@@ -1,211 +1,213 @@
+**English** · [Русский](README.ru.md)
+
 # SL6801 GUI — Retro-Future Emulator Console
 
-Локальная веб-панель для эмулятора Smartlink SL6801 на QEMU. Один экран:
-живой framebuffer устройства, панель физических кнопок, панель
-переключателей «железа», управление QEMU и скриншоты.
+A local web panel for the Smartlink SL6801 emulator on QEMU. One screen:
+the live device framebuffer, a panel of physical buttons, a panel of
+hardware switches, QEMU control and screenshots.
 
-**Стиль:** тёмный фон `#070b14`, неон cyan/magenta/amber/green, сетка на
-фоне, моноширинная типографика, объёмные кнопки и сегментные тумблеры.
+**Style:** dark background `#070b14`, neon cyan/magenta/amber/green, a grid in
+the background, monospace typography, chunky buttons and segmented toggles.
 
-**CRT-эффектов нет специально:** экран устройства — чистый резкий
-прямоугольник, nearest-neighbour апскейл, только тонкая неоновая рамка.
-Никаких скан-линий, виньетки, шума, бликов и «выпуклости» поверх пикселей.
+**No CRT effects, on purpose:** the device screen is a clean, sharp
+rectangle, nearest-neighbour upscaling, only a thin neon frame.
+No scanlines, vignette, noise, glare or "bulge" over the pixels.
 
 ---
 
-## Запуск
+## Launch
 
 ```bash
 ./gui
 ```
 
-Скрипт из корня репозитория:
+The script in the repository root:
 
-1. проверяет QEMU и при отсутствии вызывает
-   `emulator/scripts/build_qemu_m1.sh` (в текущем дереве QEMU уже собран);
-2. проверяет Python 3 и Pillow;
-3. запускает backend на `http://127.0.0.1:8765/`;
-4. открывает браузер через `webbrowser`/`xdg-open`, если он доступен;
-5. поднимает QEMU и пропатчивает ViewTask через GDB;
-6. по Ctrl-C корректно останавливает backend и QEMU.
+1. checks QEMU and, if it is missing, invokes
+   `emulator/scripts/build_qemu_m1.sh` (QEMU is already built in this tree);
+2. checks Python 3 and Pillow;
+3. starts the backend on `http://127.0.0.1:8765/`;
+4. opens the browser via `webbrowser`/`xdg-open`, if it is available;
+5. brings up QEMU and patches ViewTask via GDB;
+6. on Ctrl-C stops the backend and QEMU cleanly.
 
-Полезные варианты:
+Useful options:
 
 ```bash
-./gui --no-open                  # без браузера
-./gui --no-autostart             # GUI без автозапуска QEMU
-./gui --port 8770                # другой HTTP-порт
-./gui --fps 24                   # частота захвата кадров
-./gui --fresh-nv                 # удалить flash-nv overlay перед стартом
-SL6801_GUI_NO_BROWSER=1 ./gui    # то же, что --no-open
+./gui --no-open                  # start without a browser
+./gui --no-autostart             # GUI without starting QEMU
+./gui --port 8770                # different HTTP port
+./gui --fps 24                   # frame capture rate
+./gui --fresh-nv                 # delete the flash-nv overlay before boot
+SL6801_GUI_NO_BROWSER=1 ./gui    # same as --no-open
 ```
 
-Backend можно запустить и напрямую:
+The backend can also be started directly:
 
 ```bash
 python3 emulator/gui/server.py --no-open --no-autostart
 ```
 
-QEMU использует **отдельный GDB-порт 12500** (если занят — 12501…),
-QMP-сокет `emulator/gui/run/qmp.sock` и flash-NV
-`emulator/gui/run/flash-nv.bin`. Это не конфликтует с другими прогонами.
+QEMU uses a **dedicated GDB port 12500** (12501… if it is taken),
+the QMP socket `emulator/gui/run/qmp.sock` and flash-NV
+`emulator/gui/run/flash-nv.bin`. This does not conflict with other runs.
 
 ---
 
-## Структура
+## Structure
 
 ```
-gui                                  # единый вход (chmod +x), обёртка над server.py
+gui                                  # entry point (chmod +x), wrapper over server.py
 emulator/gui/
-├── README.md                        # этот файл
-├── server.py                        # stdlib HTTP-сервер + JSON API
+├── README.md                        # this file
+├── server.py                        # stdlib HTTP server + JSON API
 ├── runner.py                        # QEMU lifecycle, GDB patch, QMP→PNG
 ├── static/
-│   ├── index.html                   # единственная страница
-│   ├── styles.css                   # неоновая тема, сетка, кнопки, тумблеры
-│   └── app.js                       # 30 fps canvas, статус, SD-браузер
+│   ├── index.html                   # the single page
+│   ├── styles.css                   # neon theme, grid, buttons, toggles
+│   └── app.js                       # 30 fps canvas, status, SD browser
 ├── .gitignore                       # run/, __pycache__/
 └── run/                             # runtime: qemu.log, patch.log, qmp.sock,
-                                     # flash-nv.bin, hw-state.json (создаётся сам)
+                                     # flash-nv.bin, hw-state.json (created automatically)
 ```
 
-Скриншоты сохраняются в `emulator/screenshots/gui_YYYYMMDD_HHMMSS.png`
-(нативные 128×160, PNG, без апскейла).
+Screenshots are saved to `emulator/screenshots/gui_YYYYMMDD_HHMMSS.png`
+(native 128×160, PNG, no upscaling).
 
 ---
 
-## Что реально работает (проверено)
+## What actually works (verified)
 
-- **Живой экран 128×160** из `0x50000000` через QMP `pmemsave` на 30 fps
-  (замер: `fps=30.0`, `frame_age≈0.01 s`), PNG без JPEG-артефактов,
-  nearest-neighbour в браузере.
-- **Boot:** QEMU поднимается, GDB-скрипт `emulator/scripts/m2_tasks_local.gdb`
-  автоматически пере target-ится на выбранный порт, ViewTask патчится в
-  локальную задачу CPU0 (`VIEWTASK patched type=0`), прошивка доходит до
-  UI. На экране видны часы: `21:24`, `2026-11-06`, `SAT` — совпадают с
+- **Live 128×160 screen** from `0x50000000` via QMP `pmemsave` at 30 fps
+  (measured: `fps=30.0`, `frame_age≈0.01 s`), PNG without JPEG artefacts,
+  nearest-neighbour in the browser.
+- **Boot:** QEMU comes up, the GDB script `emulator/scripts/m2_tasks_local.gdb`
+  automatically retargets itself to the chosen port, ViewTask is patched into a
+  local CPU0 task (`VIEWTASK patched type=0`), and the firmware reaches the
+  UI. The clock is visible on the screen: `21:24`, `2026-11-06`, `SAT` — they match the
   host RTC.
-- **Start / Stop / Restart** из UI и API; повторный restart во время
-  boot игнорируется (сериализация операций), после остановки QEMU-процесс
-  действительно исчезает.
-- **Screenshot** — PNG сохраняется в `emulator/screenshots/` и отдаётся
-  обратно в UI (`/shot/<name>.png`).
-- **Кнопки:** Power, Reset, Up/Down/Left/Right, OK, Back, Menu, Vol+/Vol−
-  с объёмным нажатием и неоновой подсветкой; клавиатура: стрелки, Enter,
-  Esc, M, +/−, Space. Нажатия логируются backend и доступны через API.
-- **Переключатели:** Charging/VBUS, Battery (slider, код PMU `0x2E`),
-  Backlight (slider, PWM3 `0x40084000`, яркость 0–100 %),
-  Headphones, Touch injection, RTC time, UI-легенда, USB host, SD card,
-  Device power. Состояние хранится на backend (`run/hw-state.json`) и
-  отображается в UI.
-- **DEVICE POWER / POWER:** OFF показывает заглушку `POWER OFF`; нажатие
-  `POWER` в Input Console возвращает `switches.power=true`, сохраняет
-  `hw-state.json`, убирает заглушку и инжектит PMU `press`/`release`.
-  Переключатель `ON` в Hardware Bay также убирает заглушку (state-only,
-  отдельного QOM-свойства rail в C-модели нет).
-- **Индикаторы:** RUNNING/STOPPED/BOOTING/ERROR, fps, uptime, host RTC,
-  QEMU PID, GDB-порт, frame seq/age, версия/хэш прошивки (заглушка
-  `STOCK dump.bin`, SHA-256 первых 12 hex), последний скриншот.
-- **Адаптивность:** две колонки на десктопе, одна на узких экранах;
-  проверено в 1440×1180 и 420×1300.
-- **Виртуальная SD-карта (UI):** панель `VIRTUAL SD CARD` на всю ширину
-  между верхними блоками и `Telemetry & Log` (видна только при включённом
-  SD CARD): статус `ATTACHED / PENDING RESTART`,
-  used/free/cluster, breadcrumb, вход/выход из папок, создание папки,
-  удаление с подтверждением, форматирование, drag-n-drop загрузка файлов,
-  скачивание образа (`IMAGE`) и автообновление раз в 2.5 с.
-- **Офлайн:** без CDN, без Node/Tauri, только Python stdlib + Pillow.
+- **Start / Stop / Restart** from the UI and the API; a repeated restart during
+  boot is ignored (operations are serialised), and after a stop the QEMU process
+  really does disappear.
+- **Screenshot** — the PNG is saved to `emulator/screenshots/` and served
+  back to the UI (`/shot/<name>.png`).
+- **Buttons:** Power, Reset, Up/Down/Left/Right, OK, Back, Menu, Vol+/Vol−
+  with a raised press effect and neon glow; keyboard: arrows, Enter,
+  Esc, M, +/−, Space. Presses are logged by the backend and available through the API.
+- **Switches:** Charging/VBUS, Battery (slider, PMU code `0x2E`),
+  Backlight (slider, PWM3 `0x40084000`, brightness 0–100 %),
+  Headphones, Touch injection, RTC time, UI legend, USB host, SD card,
+  Device power. The state is kept on the backend (`run/hw-state.json`) and
+  shown in the UI.
+- **DEVICE POWER / POWER:** OFF shows the `POWER OFF` placeholder; pressing
+  `POWER` in the Input Console returns `switches.power=true`, persists
+  `hw-state.json`, removes the placeholder and injects PMU `press`/`release`.
+  The `ON` switch in the Hardware Bay also removes the placeholder (state-only,
+  there is no separate QOM rail property in the C model).
+- **Indicators:** RUNNING/STOPPED/BOOTING/ERROR, fps, uptime, host RTC,
+  QEMU PID, GDB port, frame seq/age, firmware version/hash (the placeholder
+  `STOCK dump.bin`, SHA-256 of the first 12 hex), last screenshot.
+- **Adaptive layout:** two columns on the desktop, one on narrow screens;
+  verified at 1440×1180 and 420×1300.
+- **Virtual SD card (UI):** a full-width `VIRTUAL SD CARD` panel
+  between the top blocks and `Telemetry & Log` (visible only when
+  SD CARD is on): the `ATTACHED / PENDING RESTART` status,
+  used/free/cluster, breadcrumb, entering and leaving folders, creating a folder,
+  deleting with confirmation, formatting, drag-n-drop file upload,
+  downloading the image (`IMAGE`) and auto-refresh every 2.5 s.
+- **Offline:** no CDN, no Node/Tauri, only the Python stdlib + Pillow.
 
 ---
 
-## Запись видео
+## Video recording
 
-Пятая кнопка в **MAIN CONTROL** — `● REC / CAPTURE SCREEN`. Она пишет
-именно экран устройства: canvas `#screen` (128×160) →
+The fifth button in **MAIN CONTROL** is `● REC / CAPTURE SCREEN`. It records
+exactly the device screen: the `#screen` canvas (128×160) →
 
 ```js
 canvas.captureStream(24) → MediaRecorder
 ```
 
-Доступные кодеки перебираются по порядку: `video/webm;codecs=vp9`,
-`video/webm;codecs=vp8`, затем `video/webm`. Чанки собираются в `Blob`,
-а по STOP:
+The available codecs are tried in order: `video/webm;codecs=vp9`,
+`video/webm;codecs=vp8`, then `video/webm`. Chunks are collected into a `Blob`,
+and on STOP:
 
-- если браузер поддерживает `window.showSaveFilePicker`, открывается
-  диалог с именем `sl6801-YYYYMMDD-HHMMSS.webm`;
-- иначе файл скачивается через `<a download>`;
-- имя и размер показываются в toast.
+- if the browser supports `window.showSaveFilePicker`, a dialog opens
+  with the name `sl6801-YYYYMMDD-HHMMSS.webm`;
+- otherwise the file is downloaded via `<a download>`;
+- the name and size are shown in a toast.
 
-Во время записи кнопка становится `■ STOP REC` с красной пульсацией и
-таймером (`● REC 00:12`). Запись запрещена, пока QEMU не `running` или
-нет кадра (кнопка disabled + toast при прямом вызове). При Stop/Restart
-эмулятора запись автоматически останавливается и сохраняется.
+While recording the button becomes `■ STOP REC` with a red pulse and a
+timer (`● REC 00:12`). Recording is not allowed while QEMU is not `running` or
+there is no frame (button disabled + toast on a direct call). On Stop/Restart of
+the emulator the recording is stopped automatically and saved.
 
-Для диагностики после остановки доступен `window.__lastRecording =
-{size, type, chunks}`. Проверено в headless Chrome 156 (MediaRecorder и
-`captureStream` доступны, VP9): запись 128×160, 31 кадр за 2.3 с,
-`.webm` с EBML-заголовком открывается.
+For diagnostics, after stopping, `window.__lastRecording =
+{size, type, chunks}` is available. Verified in headless Chrome 156 (MediaRecorder and
+`captureStream` available, VP9): a 128×160 recording, 31 frames in 2.3 s,
+the `.webm` with an EBML header opens.
 
 ---
 
-## Что пока заглушка / TODO HW
+## What is still a placeholder / TODO HW
 
-Все переключатели «железа» в v1 **не пишут в модель устройства** — они
-честно помечены `TODO HW` в UI:
+All hardware switches in v1 **do not write to the device model** — they are
+honestly marked `TODO HW` in the UI:
 
-| Переключатель | Состояние | Что нужно для реального эффекта |
+| Switch | State | What is needed for a real effect |
 |---|---|---|
-| Charging / VBUS | backend | запись бита VBUS в CPLD PMU (`+0x98`/`+0x110`) |
-| Battery level | backend | запись PMU `0x2E` / обновление battery callback |
-| Backlight | backend | **реализовано:** PWM3 `0x40084080+4`; QOM `backlight-on`/`backlight-level` (см. `docs/backlight.md`) |
-| Headphones | backend | событие jack detect (CPLD/EXTI + вспомогательный ADC) |
-| Touch injection | backend | инъекция CST816D (координаты/tap/swipe) |
-| RTC date/time | backend | подмена времени CPLD `0x40085000+4/+8` |
-| USB host | backend | эмуляция USB-контроллера (сейчас заглушка) |
-| SD card | backend | панель UI готова; нужны FAT32-образ и `/api/sd*` (backend) |
-| Device power | backend + POWER key wake | QOM-свойства rail/brown-out нет; `POWER` при OFF возвращает `power=ON`, persist и PMU press/release |
+| Charging / VBUS | backend | writing the VBUS bit in the CPLD PMU (`+0x98`/`+0x110`) |
+| Battery level | backend | writing PMU `0x2E` / updating the battery callback |
+| Backlight | backend | **implemented:** PWM3 `0x40084080+4`; QOM `backlight-on`/`backlight-level` (see `docs/backlight.md`) |
+| Headphones | backend | jack detect event (CPLD/EXTI + auxiliary ADC) |
+| Touch injection | backend | CST816D injection (coordinates/tap/swipe) |
+| RTC date/time | backend | spoofing the CPLD time `0x40085000+4/+8` |
+| USB host | backend | USB controller emulation (currently a placeholder) |
+| SD card | backend | the UI panel is ready; a FAT32 image and `/api/sd*` (backend) are needed |
+| Device power | backend + POWER key wake | there are no rail/brown-out QOM properties; `POWER` while OFF returns `power=ON`, persist and PMU press/release |
 
-**Кнопки:** `POST /api/key` реально инжектит POWER, ←/→ (PREV/NEXT),
-OK и VOL+/−. POWER идёт через PMU `0x31` (`power-button`), остальные —
-через KADC канал 1 (`kadc-raw-ch1`): ← = `0x0700` → keycode `0x42`,
+**Buttons:** `POST /api/key` really injects POWER, ←/→ (PREV/NEXT),
+OK and VOL+/−. POWER goes through the PMU `0x31` (`power-button`), the rest
+through KADC channel 1 (`kadc-raw-ch1`): ← = `0x0700` → keycode `0x42`,
 →/OK = `0x0020` → `0x43`, VOL+ = `0x0200` → `0x20`,
-VOL− = `0x0300` → `0x36`; отпускание — `0x0F00` при вставленной SD
-(card-detect), иначе `0x0FFF`. Up/Down/Menu/Back/Reset пока только
-логируются. Детали и HMP-проверка — `emulator/docs/adc.md`.
+VOL− = `0x0300` → `0x36`; release — `0x0F00` with an SD card inserted
+(card-detect), otherwise `0x0FFF`. Up/Down/Menu/Back/Reset are only
+logged for now. Details and the HMP check — `emulator/docs/adc.md`.
 
-Прошивка по-прежнему берёт время из host RTC (`-rtc clock=host,base=localtime`);
-override RTC из UI — только состояние/показ.
+The firmware still takes the time from the host RTC (`-rtc clock=host,base=localtime`);
+overriding the RTC from the UI is state/display only.
 
 ---
 
-## Первый запуск без дампов
+## First launch without dumps
 
-Публичная сборка не содержит вендорской прошивки. Если `dump.bin` и
-`rom.bin` отсутствуют, GUI показывает окно **Bring your own dump**:
-выбор файлов или drag-n-drop. Нужны `dump.bin` (2 МиБ) и `rom.bin`
-(0x5C000); `bank_00400000.bin` не требуется. После загрузки обоих файлов
-появляется `START EMULATOR`.
+The public build does not contain the vendor firmware. If `dump.bin` and
+`rom.bin` are missing, the GUI shows the **Bring your own dump** window:
+file selection or drag-n-drop. You need `dump.bin` (2 MiB) and `rom.bin`
+(0x5C000); `bank_00400000.bin` is not required. Once both files are uploaded,
+`START EMULATOR` appears.
 
 ## HTTP API
 
-| Метод | Путь | Назначение |
+| Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/status` | полный JSON: state, fps, seq, switches, logs, fw, dumps, battery, backlight |
-| GET | `/api/dumps` | состояние `dump.bin`/`rom.bin`: путь, размер, missing |
-| POST | `/api/firmware` | raw body: 2 МиБ flash или 0x5C000 mask ROM; сохраняет и перезапускает |
-| GET | `/api/frame` | последний PNG-кадр, заголовок `X-Frame-Seq`; `204` если кадра нет |
-| GET | `/api/log` | последние 120 строк лога |
-| GET | `/api/sd?path=/Music` | листинг папки + `attached/image/stats` |
-| GET | `/api/sd/image` | скачать образ SD-карты |
+| GET | `/api/status` | full JSON: state, fps, seq, switches, logs, fw, dumps, battery, backlight |
+| GET | `/api/dumps` | state of `dump.bin`/`rom.bin`: path, size, missing |
+| POST | `/api/firmware` | raw body: 2 MiB flash or 0x5C000 mask ROM; saves and restarts |
+| GET | `/api/frame` | last PNG frame, `X-Frame-Seq` header; `204` if there is no frame |
+| GET | `/api/log` | last 120 log lines |
+| GET | `/api/sd?path=/Music` | folder listing + `attached/image/stats` |
+| GET | `/api/sd/image` | download the SD card image |
 | POST | `/api/sd/mkdir` | `{"path":"/Music","name":"Album"}` |
 | POST | `/api/sd/delete` | `{"path":"/Music","name":"book.mp3"}` |
-| POST | `/api/sd/format` | `{}` — пересоздать FAT32-образ |
+| POST | `/api/sd/format` | `{}` — recreate the FAT32 image |
 | POST | `/api/sd/upload?path=/Music&name=book.mp3` | raw `application/octet-stream` |
-| GET | `/shot/<name>.png` | сохранённый скриншот |
+| GET | `/shot/<name>.png` | saved screenshot |
 | POST | `/api/control` | `{"action":"start"\|"stop"\|"restart"\|"screenshot"}` |
 | POST | `/api/key` | `{"key":"up","action":"down"\|"up"\|"press"}` |
-| POST | `/api/switch` | `{"name":"charging","value":true}`, battery — код 0..127, backlight — 0..100, rtc — `YYYY-MM-DD HH:MM:SS` |
+| POST | `/api/switch` | `{"name":"charging","value":true}`, battery — code 0..127, backlight — 0..100, rtc — `YYYY-MM-DD HH:MM:SS` |
 
-Примеры:
+Examples:
 
 ```bash
 curl -s http://127.0.0.1:8765/api/status | python3 -m json.tool
@@ -221,39 +223,39 @@ curl -s -X POST -H 'Content-Type: application/json' \
 
 ---
 
-## Виртуальная SD-карта (UI)
+## Virtual SD card (UI)
 
-Панель `VIRTUAL SD CARD` расположена на всю ширину между верхними блоками
-(`Hardware Bay` / экран / `Input Console`) и `Telemetry & Log`; на узких
-экранах — после `Input Console` и перед `Hardware Bay`/телеметрией.
+The `VIRTUAL SD CARD` panel is full-width and sits between the top blocks
+(`Hardware Bay` / screen / `Input Console`) and `Telemetry & Log`; on narrow
+screens — after `Input Console` and before `Hardware Bay`/the telemetry.
 
-Что умеет панель:
+What the panel can do:
 
-- панель видна **только когда свитч SD CARD включён**; при включении
-  GUI спрашивает «Restart the emulator?», при согласии перезапускает
-  эмулятор, при отказе оставляет свитч OFF; при выключении спрашивает
-  так же (отказ оставляет карту подключённой);
-- статус `ATTACHED` / `PENDING RESTART` и бейдж `128 MiB`; пока идёт
-  рестарт — `PENDING RESTART` и подсказка `restart the emulator to attach
+- the panel is visible **only when the SD CARD switch is on**; when switched on,
+  the GUI asks "Restart the emulator?", restarts the
+  emulator if you agree, and leaves the switch OFF if you refuse; when switched off it asks
+  the same way (refusing leaves the card attached);
+- the `ATTACHED` / `PENDING RESTART` status and the `128 MiB` badge; while the
+  restart is in progress — `PENDING RESTART` and the hint `restart the emulator to attach
   the card`;
-- список, загрузка, `+ FOLDER`, удаление, `FORMAT` и `IMAGE` доступны,
-  как только свитч ON; изменения увидит прошивка после рестарта;
-- полоса заполнения и строка `used / capacity · free`, размер кластера;
-- breadcrumb с кликабельными сегментами, `↑ UP`, `REFRESH`, `+ FOLDER`,
-  `FORMAT` (с `confirm`);
-- список папок/файлов: имя, размер, дата; папка открывается кликом,
-  у любой записи есть иконка удаления с подтверждением; пустая папка
-  показывает `EMPTY FOLDER`;
-- drag-n-drop файлов на панель: файлы уходят последовательно в текущую
-  папку (`POST /api/sd/upload`), затем список и статистика обновляются;
-  drop прошивки на экран устройства по-прежнему обрабатывается отдельным
-  оверлеем и не пересекается с SD-панелью;
-- после каждой операции — toast `ok`/`error`; раз в 2.5 с панель тихо
-  перечитывает `GET /api/sd`, чтобы показывать изменения, сделанные
-  прошивкой;
-- кнопка `IMAGE` скачивает текущий образ через `GET /api/sd/image`.
+- listing, upload, `+ FOLDER`, delete, `FORMAT` and `IMAGE` are available
+  as soon as the switch is ON; the firmware will see the changes after a restart;
+- a fill bar and the `used / capacity · free` line, the cluster size;
+- a breadcrumb with clickable segments, `↑ UP`, `REFRESH`, `+ FOLDER`,
+  `FORMAT` (with `confirm`);
+- a folder/file list: name, size, date; a folder opens on click,
+  every entry has a delete icon with confirmation; an empty folder
+  shows `EMPTY FOLDER`;
+- drag-n-drop of files onto the panel: files go one by one into the current
+  folder (`POST /api/sd/upload`), then the list and the stats are refreshed;
+  dropping firmware onto the device screen is still handled by a separate
+  overlay and does not overlap with the SD panel;
+- after every operation — a toast `ok`/`error`; every 2.5 s the panel quietly
+  re-reads `GET /api/sd` to show changes made by
+  the firmware;
+- the `IMAGE` button downloads the current image via `GET /api/sd/image`.
 
-Ответ `GET /api/sd?path=/Music`:
+Response of `GET /api/sd?path=/Music`:
 
 ```json
 {
@@ -271,163 +273,163 @@ curl -s -X POST -H 'Content-Type: application/json' \
 }
 ```
 
-Backend отдаёт `switch` (свитч), `attached` (текущий QEMU реально
-запущен с картой) и `restart_required`; панель показывает `ATTACHED`
-или `PENDING RESTART`. Чтобы прошивка увидела карту, включите `SD CARD`
-и согласитесь на перезапуск эмулятора.
+The backend returns `switch` (the switch), `attached` (the current QEMU really
+started with the card) and `restart_required`; the panel shows `ATTACHED`
+or `PENDING RESTART`. For the firmware to see the card, turn on `SD CARD`
+and agree to the emulator restart.
 
 ---
 
-## Как устроен захват кадра
+## How frame capture works
 
-1. QEMU стартует с `-S` (CPU припаркован).
-2. Backend подключается к QMP (`unix:run/qmp.sock`) и ждёт gdbstub.
-3. GDB batch-скрипт патчит ViewTask и делает `detach` — CPU идёт.
-4. Поток capture каждые ~33 мс выполняет QMP `pmemsave` региона
-   `0x50000000`, 40960 байт (128×160×2, RGB565 LE), конвертирует через
-   предвычисленный LUT в RGB888 и отдаёт PNG.
-5. Браузер опрашивает `/api/frame` каждые 32 мс и рисует в
-   `<canvas width=128 height=160>` с `imageSmoothingEnabled = false`;
+1. QEMU starts with `-S` (the CPU is parked).
+2. The backend connects to QMP (`unix:run/qmp.sock`) and waits for gdbstub.
+3. The GDB batch script patches ViewTask and does `detach` — the CPU runs.
+4. The capture thread every ~33 ms performs QMP `pmemsave` of the
+   `0x50000000` region, 40960 bytes (128×160×2, RGB565 LE), converts it through
+   a precomputed LUT to RGB888 and serves a PNG.
+5. The browser polls `/api/frame` every 32 ms and draws into
+   `<canvas width=128 height=160>` with `imageSmoothingEnabled = false`;
    CSS `image-rendering: pixelated`.
 
-Никаких внешних зависимостей, кроме Pillow (только серверная сторона).
+No external dependencies apart from Pillow (server side only).
 
 ---
 
-## Остановка и уборка
+## Stopping and cleanup
 
-- `Ctrl-C` в терминале с `./gui` → `server.py` получает SIGINT/SIGTERM,
-  вызывает `Emulator.shutdown()`, убивает QEMU (SIGTERM, затем SIGKILL)
-  и закрывает QMP.
-- Если backend упал, QEMU может остаться; проверьте:
-  `pgrep -af qemu-system-arm` и при необходимости `pkill -f smartlink-sl6801`.
-- Runtime-файлы: `emulator/gui/run/` (можно удалить целиком, пересоздастся).
+- `Ctrl-C` in the terminal running `./gui` → `server.py` receives SIGINT/SIGTERM,
+  calls `Emulator.shutdown()`, kills QEMU (SIGTERM, then SIGKILL)
+  and closes QMP.
+- If the backend crashed, QEMU may stay behind; check:
+  `pgrep -af qemu-system-arm` and, if needed, `pkill -f smartlink-sl6801`.
+- Runtime files: `emulator/gui/run/` (can be deleted entirely, it is recreated).
 
 ---
 
-## Результаты финального теста
+## Final test results
 
-Проверено на этой машине (2026-11-06):
+Verified on this machine (2026-11-06):
 
-| Проверка | Результат |
+| Check | Result |
 |---|---|
-| `./gui --port 8765` | поднялся, URL `http://127.0.0.1:8765/`, QEMU PID выдан |
+| `./gui --port 8765` | came up, URL `http://127.0.0.1:8765/`, QEMU PID assigned |
 | Boot + GDB patch | `VIEWTASK patched type=0`, state `starting → running` |
-| Живой экран | `fps=30.0`, `frame_seq` растёт, на экране часы host RTC |
-| Start после Stop | `stopping → stopped → starting → running`, новый PID |
-| Restart | `stopping → starting → running`, новый PID, кадры пошли |
-| Двойной restart | второй запрос `accepted:false`, boot не сломан |
+| Live screen | `fps=30.0`, `frame_seq` growing, host RTC clock on the screen |
+| Start after Stop | `stopping → stopped → starting → running`, new PID |
+| Restart | `stopping → starting → running`, new PID, frames started flowing |
+| Double restart | the second request `accepted:false`, boot not broken |
 | Screenshot | `emulator/screenshots/gui_20261106_212356.png`, 6168 B, 128×160 |
 | Switch battery=110 | `0x6E / 4359 mV / 100%` |
-| RTC `2026-11-06 12:34:56` | сохранён как `2026-11-06T12:34:56` |
-| Невалидные данные | `400` (battery 999, unknown switch, unknown action) |
+| RTC `2026-11-06 12:34:56` | saved as `2026-11-06T12:34:56` |
+| Invalid data | `400` (battery 999, unknown switch, unknown action) |
 | Frame while stopped | `204` |
 | Screenshot while stopped | `409 no frame captured yet` |
-| Ctrl-C / SIGINT | backend и QEMU завершились, процессов не осталось |
-| UI (headless Chrome) | без console errors; 1440×1180 и 420×1300 |
+| Ctrl-C / SIGINT | backend and QEMU terminated, no processes left |
+| UI (headless Chrome) | no console errors; 1440×1180 and 420×1300 |
 
-Артефакты:
+Artefacts:
 
-- `emulator/screenshots/gui_20261106_211655.png` — часы после boot;
-- `emulator/screenshots/gui_20261106_212356.png` — финальный кадр;
-- `emulator/screenshots/console_desktop.png` — скриншот всего UI (1440×1180);
-- `emulator/screenshots/console_mobile.png` — адаптив 420×1300.
+- `emulator/screenshots/gui_20261106_211655.png` — the clock after boot;
+- `emulator/screenshots/gui_20261106_212356.png` — the final frame;
+- `emulator/screenshots/console_desktop.png` — a screenshot of the whole UI (1440×1180);
+- `emulator/screenshots/console_mobile.png` — the 420×1300 responsive layout.
 
-### Панель виртуальной SD-карты (2026-11-08)
+### Virtual SD card panel (2026-11-08)
 
-UI проверялся в headless Chrome 156 на временном mock-сервере вне
-репозитория (статика из `emulator/gui/static/` + in-memory реализация
-контракта `/api/sd*`), чтобы не зависеть от параллельной работы над
+The UI was checked in headless Chrome 156 against a temporary mock server outside
+the repository (the statics from `emulator/gui/static/` + an in-memory implementation of the
+`/api/sd*` contract), to avoid depending on parallel work on the
 backend.
 
-| Проверка | Результат |
+| Check | Result |
 |---|---|
 | `node --check app.js` | OK |
-| Расположение | панель ниже верхних блоков и выше `Telemetry & Log`; на 420 px — после `Input Console` |
-| Листинг / вход в папку | `/` → `Music` → `Album`, breadcrumb `/ / Music`, `↑ UP` назад |
-| `+ FOLDER` / удаление | папка создаётся и удаляется, оба действия с toast |
-| Drag-n-drop | 2 файла загружены последовательно; drop на SD не показывает firmware-overlay |
-| Внешние изменения | автообновление раз в 2.5 с подхватило файл, созданный мимо панели |
-| `FORMAT` | confirm, пустой root, сообщение `EMPTY FOLDER`, toast |
-| SD OFF | панель скрыта; INSERT с отказом от рестарта оставляет свитч OFF |
-| SD ON | подтверждение рестарта, `PENDING RESTART` → `ATTACHED`, панель видна |
-| EJECT | подтверждение рестарта, панель скрывается, свитч OFF |
-| JS errors | нет (кроме ожидаемого 404 `/ws/audio` у mock-сервера) |
-| Adaptive | 1440×1600 и 420×1800, горизонтального скролла нет |
+| Placement | the panel is below the top blocks and above `Telemetry & Log`; at 420 px — after `Input Console` |
+| Listing / entering a folder | `/` → `Music` → `Album`, breadcrumb `/ / Music`, `↑ UP` back |
+| `+ FOLDER` / delete | the folder is created and deleted, both actions with a toast |
+| Drag-n-drop | 2 files uploaded one by one; a drop onto the SD does not show the firmware overlay |
+| External changes | the auto-refresh every 2.5 s picked up a file created outside the panel |
+| `FORMAT` | confirm, empty root, the `EMPTY FOLDER` message, toast |
+| SD OFF | the panel is hidden; INSERT with a refused restart leaves the switch OFF |
+| SD ON | restart confirmation, `PENDING RESTART` → `ATTACHED`, the panel is visible |
+| EJECT | restart confirmation, the panel hides, switch OFF |
+| JS errors | none (apart from the expected 404 `/ws/audio` from the mock server) |
+| Adaptive | 1440×1600 and 420×1800, no horizontal scroll |
 
-Артефакты:
+Artefacts:
 
-- `emulator/screenshots/sd_panel_desktop_1440.png` — панель на десктопе,
-  открыта `/Music`;
-- `emulator/screenshots/sd_panel_mobile_420.png` — адаптив 420 px;
-- `emulator/screenshots/sd_panel_ejected_1440.png` — состояние `EJECTED`.
-
----
-
-## Дальнейшие шаги
-
-1. Провести VBUS/battery/headphones/touch/RTC через свойства машины
-   (`-M ...,vbus=on,battery=0x55`) и QMP `qom-set`.
-2. Touch-инъекция CST816D и тач-зона поверх экрана.
-3. Long-press/repeat для KADC-кнопок и RECORD, если подтвердится.
-4. Сериализация состояния переключателей в snapshot/воспроизведение.
-5. Скины (`skin.json`) и hot reload — см. `emulator/docs/ui-and-skins.md`.
+- `emulator/screenshots/sd_panel_desktop_1440.png` — the panel on the desktop,
+  with `/Music` open;
+- `emulator/screenshots/sd_panel_mobile_420.png` — the 420 px responsive layout;
+- `emulator/screenshots/sd_panel_ejected_1440.png` — the `EJECTED` state.
 
 ---
 
-## Прошивка и тач (v1.1)
+## Next steps
 
-### Загрузка прошивки перетаскиванием
+1. Route VBUS/battery/headphones/touch/RTC through machine properties
+   (`-M ...,vbus=on,battery=0x55`) and QMP `qom-set`.
+2. CST816D touch injection and a touch zone over the screen.
+3. Long-press/repeat for the KADC buttons and RECORD, if that is confirmed.
+4. Serialise the switch state into snapshot/replay.
+5. Skins (`skin.json`) and hot reload — see `emulator/docs/ui-and-skins.md`.
 
-Перетащите `.bin`/`.dump`/`.img` на экран устройства (или в любое место окна) —
-появится оверлей `DROP FIRMWARE`. После отпускания файл сохраняется в
-`emulator/gui/run/`, QEMU перезапускается уже с этим образом, а в телеметрии
-`FIRMWARE` показывает имя загруженного файла.
+---
 
-Ограничения: до 16 МиБ; пустой образ (все `0x00/0xFF`) отвергается.
-Выбор живёт до перезапуска самого GUI (при старте снова берётся
-`smartlink_flash/dump.bin`).
+## Firmware and touch (v1.1)
 
-API: `POST /api/firmware` (raw body + заголовок `X-Filename`).
+### Drag-and-drop firmware upload
 
-### Тач
+Drag a `.bin`/`.dump`/`.img` onto the device screen (or anywhere in the window) —
+the `DROP FIRMWARE` overlay appears. On release the file is saved to
+`emulator/gui/run/`, QEMU restarts with that image, and in the telemetry
+`FIRMWARE` shows the name of the uploaded file.
 
-Клик и протаскивание по экрану превращаются в pointer-события и уходят в
-`POST /api/touch` как `{"x":0..127,"y":0..159,"action":"down|move|up"}`.
-На экране рисуется неоновый маркер касания.
+Limits: up to 16 MiB; an empty image (all `0x00/0xFF`) is rejected.
+The choice lives until the GUI itself is restarted (on start
+`smartlink_flash/dump.bin` is used again).
 
-В QEMU-модели это отображается в регистры CST816D через QOM-свойства
-`touch-x`, `touch-y`, `touch-gesture`, `touch-pressed`; пока эти свойства
-не добавлены в сборку QEMU, события помечаются как `state only`.
+API: `POST /api/firmware` (raw body + the `X-Filename` header).
 
-### Инъекция кнопок (QOM)
+### Touch
 
-- `POWER` → QOM `power-button` (`press`/`release`, авто-release через 180 мс).
-  Если `DEVICE POWER` был OFF, `POWER down/press` сначала ставит
-  `switches.power=true` (persist) и снимает заглушку `POWER OFF`; для
-  QEMU в состоянии `paused` перед инъекцией отправляется QMP `cont`.
-  Чтобы короткий PMU-press не оставил панель в `SLEEP MODE`, после release
-  восстанавливается прежний уровень backlight (100 %, если экран был
-  выключен). `POST /api/key` возвращает актуальный `switches`, поэтому UI
-  обновляет тумблер и overlay сразу, не ожидая следующего `/api/status`.
-- `OK` → QOM `kadc-raw-ch1` (`0x20` = нажатие → keycode `0x43`, `0x0FFF` = отпущено).
-- Остальные кнопки пока только логируются: их key-ADC пороги/коды ещё не
-  сопоставлены с именами.
+A click and a drag across the screen become pointer events and go to
+`POST /api/touch` as `{"x":0..127,"y":0..159,"action":"down|move|up"}`.
+A neon touch marker is drawn on the screen.
 
-Проверка: `POST /api/key {"key":"ok","action":"press"}` → `injected: true`;
-IRQ3/PMU power event доходит до key manager. Для сценария OFF → POWER:
+In the QEMU model these map to CST816D registers through the QOM properties
+`touch-x`, `touch-y`, `touch-gesture`, `touch-pressed`; until those properties
+are added to the QEMU build, the events are marked as `state only`.
+
+### Button injection (QOM)
+
+- `POWER` → QOM `power-button` (`press`/`release`, auto-release after 180 ms).
+  If `DEVICE POWER` was OFF, `POWER down/press` first sets
+  `switches.power=true` (persist) and removes the `POWER OFF` placeholder; for
+  QEMU in the `paused` state a QMP `cont` is sent before the injection.
+  So that a short PMU press does not leave the panel in `SLEEP MODE`, after the release
+  the previous backlight level is restored (100 %, if the screen was
+  off). `POST /api/key` returns the current `switches`, so the UI
+  updates the toggle and the overlay immediately, without waiting for the next `/api/status`.
+- `OK` → QOM `kadc-raw-ch1` (`0x20` = press → keycode `0x43`, `0x0FFF` = released).
+- The remaining buttons are only logged for now: their key-ADC thresholds/codes have not yet been
+  mapped to names.
+
+Check: `POST /api/key {"key":"ok","action":"press"}` → `injected: true`;
+the IRQ3/PMU power event reaches the key manager. For the OFF → POWER scenario:
 `POST /api/switch {"name":"power","value":false}` → `POST /api/key
-{"key":"power","action":"down"}` → ответ содержит `switches.power=true`,
-overlay скрывается, затем `action:"up"` отправляет `power-button=release`.
+{"key":"power","action":"down"}` → the response contains `switches.power=true`,
+the overlay hides, then `action:"up"` sends `power-button=release`.
 
-### Параллельные экземпляры
+### Parallel instances
 
-По умолчанию все запуски используют `emulator/gui/run/` (flash-nv, QMP-сокет,
-hw-state, скриншоты). Для нескольких GUI одновременно задайте отдельный
-каталог:
+By default all runs use `emulator/gui/run/` (flash-nv, the QMP socket,
+hw-state, screenshots). For several GUIs at once, set a separate
+directory:
 
 ```bash
 GUI_RUN_DIR=/tmp/sl6801-run2 ./gui --port 8802
 ```
 
-Тогда у каждого процесса свой `qmp.sock`, `flash-nv.bin` и `hw-state.json`.
+Then each process has its own `qmp.sock`, `flash-nv.bin` and `hw-state.json`.

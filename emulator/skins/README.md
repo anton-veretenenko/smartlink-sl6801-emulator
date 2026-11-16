@@ -1,9 +1,11 @@
-# Скины плеера
+**English** · [Русский](README.ru.md)
 
-Скин — это декларативное описание корпуса, экрана и органов управления.
-Он не влияет на эмуляцию и не исполняет произвольный код.
+# Player skins
 
-## Структура
+A skin is a declarative description of the body, the screen and the
+controls. It does not affect emulation and never executes arbitrary code.
+
+## Structure
 
 ```
 skins/
@@ -14,7 +16,7 @@ skins/
     └── ...
 ```
 
-## Минимальный скин
+## Minimal skin
 
 ```json
 {
@@ -32,24 +34,24 @@ skins/
 }
 ```
 
-## Правила
+## Rules
 
-- Координаты — в пикселях `canvas`.
-- Экран всегда рендерится без сглаживания.
-- `scale` — целое число.
-- `rotation` — 0/90/180/270.
-- Ссылки на ассеты — только относительные, без `..`.
-- Ошибки валидации показываются в панели «Skin».
+- Coordinates are in `canvas` pixels.
+- The screen is always rendered without smoothing.
+- `scale` is an integer.
+- `rotation` is 0/90/180/270.
+- Asset references are relative only, no `..`.
+- Validation errors are shown in the "Skin" panel.
 
-## Готовый пример
+## Example
 
-[`example/skin.json`](example/skin.json) — минимальный корпус без
-внешних ассетов.
+[`example/skin.json`](example/skin.json) — a minimal body with no external
+assets.
 
-## Планы
+## Plans
 
 - hot reload;
-- редактор скинов;
-- импорт SVG;
-- анимации включения/выключения;
-- несколько скинов на профиль устройства.
+- skin editor;
+- SVG import;
+- power on/off animations;
+- several skins per device profile.

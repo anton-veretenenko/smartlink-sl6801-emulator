@@ -1,77 +1,79 @@
+**English** · [Русский](README.ru.md)
+
 # Standalone GUI
 
-Два уровня упаковки:
+Two packaging levels:
 
-1. **PyInstaller onedir** — каталог `emulator/standalone/dist/sl6801-gui/` с Python-модулями,
-   QEMU, образами и веб-ассетами (GDB опционально). Используется как backend.
-2. **Один файл AppImage с встроенным браузером (Electron)** — рекомендуемый
-   вариант для запуска двойным кликом без системного браузера и без Python
-   на машине пользователя.
+1. **PyInstaller onedir** — the directory `emulator/standalone/dist/sl6801-gui/` with Python modules,
+   QEMU, images and web assets (GDB optional). Used as the backend.
+2. **A single AppImage file with an embedded browser (Electron)** — the recommended
+   option for launching with a double click, without a system browser and without Python
+   on the user's machine.
 
 ---
 
-## 1. AppImage + встроенный Chromium (основной вариант)
+## 1. AppImage + embedded Chromium (main option)
 
-### Почему Electron, а не pywebview/Tauri
+### Why Electron and not pywebview/Tauri
 
-| Вариант | Браузер | «Один файл» | Итог |
+| Option | Browser | "Single file" | Verdict |
 |---|---|---|---|
-| **Electron** | Chromium внутри Electron | да, AppImage ~152 MiB | **выбран** |
-| pywebview + PyInstaller | WebKitGTK (системный `libwebkit2gtk-4.1`) | только с `linuxdeploy-plugin-gtk`; тянет GTK/WebKit, сотни МБ, версии WebKit/GTK должны совпасть с системой | хрупко |
-| Tauri 2 | системный WebKitGTK | нет: WebKitGTK не бандлится, на Linux всё равно нужен системный webview | не подходит под «всё в одном» |
-| CEF / pycef | Chromium внутри | да, но биндинги старые, поддержка Python-версий отстаёт | не выбран |
+| **Electron** | Chromium inside Electron | yes, AppImage ~152 MiB | **chosen** |
+| pywebview + PyInstaller | WebKitGTK (system `libwebkit2gtk-4.1`) | only with `linuxdeploy-plugin-gtk`; drags in GTK/WebKit, hundreds of MB, WebKit/GTK versions must match the system | fragile |
+| Tauri 2 | system WebKitGTK | no: WebKitGTK is not bundled, on Linux a system webview is still required anyway | does not fit "everything in one" |
+| CEF / pycef | Chromium inside | yes, but the bindings are old, Python version support lags behind | not chosen |
 
-Electron даёт предсказуемый Chromium (не зависит от системного браузера и
-WebKitGTK), упаковывается в один AppImage и хорошо документирован.
-Python/QEMU остаются sidecar-процессом — ровно тот же PyInstaller-bundle.
+Electron provides a predictable Chromium (independent of the system browser and
+WebKitGTK), packages into a single AppImage and is well documented.
+Python/QEMU remain a sidecar process — exactly the same PyInstaller bundle.
 
-### Сборка
+### Build
 
 ```bash
 ./emulator/standalone/appimage/build_appimage.sh
 ```
 
-Что нужно на машине сборки:
+What is needed on the build machine:
 
-- `curl`, `unzip`, `mksquashfs` (пакет `squashfs-tools`);
-- рабочий `emulator/standalone/dist/sl6801-gui/sl6801-gui` (если его нет, скрипт
-  вызовет `emulator/standalone/build.sh`);
-- интернет для первого скачивания Electron и appimagetool (кладутся в
-  `emulator/standalone/.cache/`, повторная сборка работает офлайн);
-- для иконки: `inkscape` или ImageMagick (`convert`).
+- `curl`, `unzip`, `mksquashfs` (the `squashfs-tools` package);
+- a working `emulator/standalone/dist/sl6801-gui/sl6801-gui` (if it is missing, the script
+  calls `emulator/standalone/build.sh`);
+- internet access for the first download of Electron and appimagetool (they are placed in
+  `emulator/standalone/.cache/`, a repeat build works offline);
+- for the icon: `inkscape` or ImageMagick (`convert`).
 
-Переменные:
+Variables:
 
 ```bash
-ELECTRON_VERSION=45.2.3   # версия Electron
-SL6801_CACHE=...          # каталог кеша (по умолчанию emulator/standalone/.cache)
-KEEP_APPDIR=1             # оставить staged AppDir для отладки
-SKIP_BACKEND_BUILD=1      # не пересобирать PyInstaller-bundle
+ELECTRON_VERSION=45.2.3   # Electron version
+SL6801_CACHE=...          # cache dir (default emulator/standalone/.cache)
+KEEP_APPDIR=1             # keep the staged AppDir for debugging
+SKIP_BACKEND_BUILD=1      # do not rebuild the PyInstaller bundle
 ```
 
-Результат:
+Result:
 
 ```
 emulator/standalone/dist/SL6801-Station-x86_64.AppImage   (~151 MiB)
 ```
 
-Публичная сборка **не содержит** `rom.bin` / `dump.bin` /
-`bank_00400000.bin`: при первом запуске GUI показывает окно
-**Bring your own dump** (два файла + drag-n-drop). Для личной сборки с
-дампами: `SL6801_BUNDLE_DUMPS=1 ./emulator/standalone/build.sh`; такой
-AppImage не выкладывать в публичный релиз.
+The public build **does not contain** `rom.bin` / `dump.bin` /
+`bank_00400000.bin`: on the first launch the GUI shows a
+**Bring your own dump** window (two files + drag-n-drop). For a personal build with
+dumps: `SL6801_BUNDLE_DUMPS=1 ./emulator/standalone/build.sh`; do not publish such an
+AppImage in a public release.
 
-Состав AppImage (несжатый AppDir ~418 MiB):
+AppImage composition (uncompressed AppDir ~418 MiB):
 
-| Компонент | Размер | Примечание |
+| Component | Size | Note |
 |---|---:|---|
-| Electron 45.2.3 (Chromium) | ~275 MiB | сам браузер + ICU, ffmpeg, SwiftShader |
-| Python/Pillow backend (без QEMU) | ~41 MiB | Python runtime, Pillow, `server.py`, `runner.py`, hw-модули |
-| `bin/qemu-system-arm` + `qemu-portable/` | ~85 MiB | portable-сборка (`emulator/qemu/portable`) + обёртка `LD_LIBRARY_PATH` |
-| `bin/gdb` + ncurses | ~11 MiB | boot-патч ViewTask |
-| образы/прошивка/веб-ассеты | ~3.5 MiB | rom.bin, bank_00400000.bin, dump.bin, rom_stub.bin, static |
+| Electron 45.2.3 (Chromium) | ~275 MiB | the browser itself + ICU, ffmpeg, SwiftShader |
+| Python/Pillow backend (without QEMU) | ~41 MiB | Python runtime, Pillow, `server.py`, `runner.py`, hw modules |
+| `bin/qemu-system-arm` + `qemu-portable/` | ~85 MiB | portable build (`emulator/qemu/portable`) + `LD_LIBRARY_PATH` wrapper |
+| `bin/gdb` + ncurses | ~11 MiB | ViewTask boot patch |
+| images/firmware/web assets | ~3.5 MiB | rom.bin, bank_00400000.bin, dump.bin, rom_stub.bin, static |
 
-Структура:
+Structure:
 
 ```
 AppDir/
@@ -87,178 +89,178 @@ AppDir/
   usr/share/icons/hicolor/256x256/apps/...
 ```
 
-### Запуск
+### Running
 
 ```bash
 chmod +x SL6801-Station-x86_64.AppImage
-./SL6801-Station-x86_64.AppImage          # или двойной клик
+./SL6801-Station-x86_64.AppImage          # or double-click
 ```
 
-Если в системе нет FUSE (контейнер, минимальная установка):
+If the system has no FUSE (container, minimal installation):
 
 ```bash
 ./SL6801-Station-x86_64.AppImage --appimage-extract-and-run
 ```
 
-`--appimage-extract-and-run` распаковывает AppImage в
-`/tmp/appimage_extracted_*` (~409 MiB) и **не удаляет** каталог после выхода —
-его можно удалить вручную. Обычный FUSE-запуск монтирует squashfs в
-`/tmp/.mount_*` и размонтирует автоматически.
+`--appimage-extract-and-run` unpacks the AppImage into
+`/tmp/appimage_extracted_*` (~409 MiB) and **does not delete** the directory after exit —
+it can be removed manually. A normal FUSE launch mounts squashfs into
+`/tmp/.mount_*` and unmounts automatically.
 
-### Куда пишутся данные
+### Where data is written
 
-AppImage монтируется read-only, поэтому все изменяемые пути уводятся в
-пользовательский каталог:
+The AppImage is mounted read-only, therefore all mutable paths are redirected into
+the user directory:
 
 ```
-$XDG_DATA_HOME/sl6801/            (по умолчанию ~/.local/share/sl6801)
+$XDG_DATA_HOME/sl6801/            (default ~/.local/share/sl6801)
   run/           flash-nv.bin, qmp.sock, qemu.log, patch.log, m2_tasks_local.gdb
   emulator/      writable EMU root; screenshots/gui_*.png
   logs/          backend-*.log (stdout/stderr backend), shell.log
-  downloads/     файлы, сохранённые из UI
-  window.json    размер/позиция окна
+  downloads/     files saved from the UI
+  window.json    window size/position
 ```
 
-Переопределения, которые Electron-лаунчер выставляет backend:
+Overrides that the Electron launcher sets for the backend:
 
 - `GUI_RUN_DIR=$DATA_DIR/run`
 - `SL6801_EMU=$DATA_DIR/emulator`
 
-`entry.py` использует `os.environ.setdefault()`, поэтому эти значения
-перекрывают пути внутри squashfs. QEMU, ROM, flash-образ и статика
-читаются прямо из смонтированного AppImage.
+`entry.py` uses `os.environ.setdefault()`, so these values
+override the paths inside squashfs. QEMU, ROM, the flash image and static files
+are read directly from the mounted AppImage.
 
-### Поведение встроенного браузера
+### Embedded browser behaviour
 
-- UI открывается в `BrowserWindow` Electron (`http://127.0.0.1:<random>/`),
-  системный браузер не запускается: backend стартует с `--no-open`,
-  `window.open`/`will-navigate` ограничены origin backend'а.
-- Backend поднимается с `--port 0`; Electron парсит строку `GUI URL : ...`
-  из stdout и только затем загружает страницу.
-- Скриншоты/записи из UI сохраняются через **нативный диалог Electron**
+- The UI opens in an Electron `BrowserWindow` (`http://127.0.0.1:<random>/`),
+  the system browser is not launched: the backend starts with `--no-open`,
+  `window.open`/`will-navigate` are restricted to the backend origin.
+- The backend is started with `--port 0`; Electron parses the line `GUI URL : ...`
+  from stdout and only then loads the page.
+- Screenshots/recordings from the UI are saved through the **native Electron dialog**
   (`preload.js` → `window.slShell.saveFile` → IPC `sl-save-file` →
-  `dialog.showSaveDialog`), а не через `<a download>` и не через
-  `showSaveFilePicker`. Диалог открывается с именем `sl6801-*.png/.webm`
-  и фильтром по типу; отмена возвращает `{canceled:true}`. Если bridge
-  недоступен (обычный браузер, `./gui`), используется прежний
-  `showSaveFilePicker`, затем `<a download>`.
-  Для автотестов без диалога: `SL6801_SAVE_TEST=/tmp/dir` — файлы пишутся
-  туда напрямую, без показа окна.
-- Остальные скачивания (`<a download>` в обычном браузере, экспорт логов)
-  по-прежнему обрабатываются `will-download` и попадают в `downloads/`.
-- Окно 1500×1000, позиция сохраняется в `window.json`.
-- GPU по умолчанию отключён (`--disable-gpu`): UI — это DOM + кадр
-  128×160, софтверный рендеринг стабильнее на VM/старых драйверах.
-  Включить аппаратное ускорение:
+  `dialog.showSaveDialog`), and not through `<a download>` and not through
+  `showSaveFilePicker`. The dialog opens with the name `sl6801-*.png/.webm`
+  and a type filter; cancellation returns `{canceled:true}`. If the bridge
+  is unavailable (regular browser, `./gui`), the previous
+  `showSaveFilePicker` is used, then `<a download>`.
+  For automated tests without a dialog: `SL6801_SAVE_TEST=/tmp/dir` — files are written
+  there directly, without showing a window.
+- Other downloads (`<a download>` in a regular browser, log export)
+  are still handled by `will-download` and end up in `downloads/`.
+- Window 1500×1000, the position is saved in `window.json`.
+- GPU is disabled by default (`--disable-gpu`): the UI is DOM + a 128×160 frame,
+  software rendering is more stable on VMs/old drivers.
+  To enable hardware acceleration:
   `SL6801_GPU=1 ./SL6801-Station-x86_64.AppImage`.
-- Закрытие окна завершает backend и QEMU; при зависании через 8 с
-  посылается `SIGKILL` всей группе процессов.
+- Closing the window terminates the backend and QEMU; if it hangs, after 8 s
+  a `SIGKILL` is sent to the whole process group.
 
-### Проверка (эта машина, 2026-11-08)
+### Verification (this machine, 2026-11-08)
 
-Проверялось из `/tmp` с чистым `HOME`, без доступа к репозиторию:
+Verified from `/tmp` with a clean `HOME`, without access to the repository:
 
-- AppImage собран, размер **152 MiB** (159 357 432 байта).
-- Запуск: окно открылось, UI отрисован, `/api/status` → `running`,
-  **30.0 fps**, `frame_seq` растёт.
-- Кнопки через реальные клики в окне: **STOP** → `stopped`; **START** →
+- The AppImage was built, size **152 MiB** (159 357 432 bytes).
+- Launch: the window opened, the UI rendered, `/api/status` → `running`,
+  **30.0 fps**, `frame_seq` grows.
+- Buttons via real clicks in the window: **STOP** → `stopped`; **START** →
   `running`, 30 fps; **RESTART** → `running`, 30 fps.
-- В renderer присутствует `typeof window.slShell.saveFile === "function"`
-  (проверено через CDP).
-- IPC-проверка: `saveBlobAs(new Blob(...), ...)` вернул `"saved"`, файл
-  появился в `SL6801_SAVE_TEST=/tmp/sl-save-test`; запись в `shell.log`
+- The renderer contains `typeof window.slShell.saveFile === "function"`
+  (checked via CDP).
+- IPC check: `saveBlobAs(new Blob(...), ...)` returned `"saved"`, the file
+  appeared in `SL6801_SAVE_TEST=/tmp/sl-save-test`; the entry in `shell.log`
   `save(test): ...`.
-- **SCREENSHOT** с `SL6801_SAVE_TEST=/tmp/sl-save-test` →
-  `/tmp/sl-save-test/sl6801-*.png` (валидный PNG 128×160); без env
-  открывается **нативный GTK-диалог «Save file»**, сохранение пишет файл
-  в `$XDG_DATA_HOME/sl6801/downloads/` (проверено).
-- Серверная копия кадра по-прежнему пишется в
+- **SCREENSHOT** with `SL6801_SAVE_TEST=/tmp/sl-save-test` →
+  `/tmp/sl-save-test/sl6801-*.png` (a valid 128×160 PNG); without the env
+  a **native GTK "Save file" dialog** opens, saving writes the file
+  into `$XDG_DATA_HOME/sl6801/downloads/` (verified).
+- The server-side copy of the frame is still written to
   `$XDG_DATA_HOME/sl6801/emulator/screenshots/gui_*.png`.
-- Логи: `$XDG_DATA_HOME/sl6801/logs/backend-*.log`, `shell.log`;
-  QEMU-логи в `run/`.
-- Системный браузер не запускался (в дереве процессов только
+- Logs: `$XDG_DATA_HOME/sl6801/logs/backend-*.log`, `shell.log`;
+  QEMU logs in `run/`.
+- The system browser was not launched (the process tree contains only
   `electron`/`sl6801-gui`/`qemu-system-arm`).
-- Обычный браузерный режим: `window.slShell === undefined`,
-  `showSaveFilePicker` есть; вызов `saveBlobAs` ушёл в picker
-  (`suggestedName`/`types` переданы), при отмене — `"canceled"`;
-  без picker — ветка `<a download>` (`"downloaded"`).
-- Закрытие окна: `backend exit code=0`, `electron`/`sl6801-gui`/QEMU
-  завершились, «висящих» процессов нет.
-- Симуляция read-only squashfs: дерево AppDir переведено в `chmod -R a-w`;
-  приложение стартовало, QEMU работал 30 fps, скриншот записался в
-  пользовательский каталог — попыток записи внутрь AppDir нет.
-- GDB отсутствует в бандле (`bin/gdb` нет), boot-патч выполняется
-  QEMU-side (`VIEWTASK patched (qemu-side)`), backend 126 MiB вместо 137.
+- Regular browser mode: `window.slShell === undefined`,
+  `showSaveFilePicker` is present; a `saveBlobAs` call went to the picker
+  (`suggestedName`/`types` passed), on cancellation — `"canceled"`;
+  without the picker — the `<a download>` branch (`"downloaded"`).
+- Closing the window: `backend exit code=0`, `electron`/`sl6801-gui`/QEMU
+  exited, there are no "hanging" processes.
+- Read-only squashfs simulation: the AppDir tree was set to `chmod -R a-w`;
+  the application started, QEMU ran at 30 fps, the screenshot was written into
+  the user directory — there are no attempts to write inside the AppDir.
+- GDB is absent from the bundle (`bin/gdb` missing), the boot patch is executed
+  QEMU-side (`VIEWTASK patched (qemu-side)`), the backend is 126 MiB instead of 137.
 
-### Ограничения и что осталось
+### Limitations and what remains
 
-- **QEMU**: `emulator/standalone/build.sh` автоматически берёт portable-сборку из
-  `emulator/qemu/portable`, если она поддерживает текущую машину
-  (`viewtask-local=` присутствует в `-M smartlink-sl6801,help`), и
-  заворачивает её в `bin/qemu-system-arm` с `LD_LIBRARY_PATH` на
-  `bin/qemu-portable/lib`. Текущий AppImage использует именно portable:
-  системными остаются glibc/libm/динамический загрузчик, а glib/gio/gobject,
-  libselinux, libmount, libffi, pcre2, z и `share/qemu` лежат внутри.
-  Если portable устарел/не собран, скрипт откатывается на in-tree QEMU из
-  `emulator/qemu/work` (тогда снова нужны системные glib/curl/gnutls/alsa
-  и т.д.). Звук в QEMU идёт через `-chardev socket` в GUI, поэтому
-  отсутствие ALSA-драйвера в portable QEMU не мешает записи/спектру.
-- **glibc**: бинарники собраны на Ubuntu 24.04 x86_64. На системах со
-  старой glibc (< 2.39) возможен отказ; собирать AppImage нужно на самой
-  старой целевой ОС.
-- **GDB** больше не входит в бандл: ViewTask патчится внутри QEMU
-  (`viewtask-local=on`), backend уменьшился на ~11 MiB. Для старого
-  fallback-режима соберите backend с `INCLUDE_GDB=1` и запускайте с
-  `SL6801_GDB_PATCH=1`; тогда `arm-none-eabi-gdb` + ncurses вернутся в
+- **QEMU**: `emulator/standalone/build.sh` automatically takes the portable build from
+  `emulator/qemu/portable` if it supports the current machine
+  (`viewtask-local=` present in `-M smartlink-sl6801,help`), and
+  wraps it into `bin/qemu-system-arm` with `LD_LIBRARY_PATH` pointing to
+  `bin/qemu-portable/lib`. The current AppImage uses exactly the portable one:
+  glibc/libm/the dynamic loader remain system, while glib/gio/gobject,
+  libselinux, libmount, libffi, pcre2, z and `share/qemu` lie inside.
+  If the portable build is outdated/not built, the script falls back to the in-tree QEMU from
+  `emulator/qemu/work` (then system glib/curl/gnutls/alsa
+  etc. are needed again). Sound in QEMU goes through `-chardev socket` into the GUI, therefore
+  the absence of an ALSA driver in the portable QEMU does not hinder recording/spectrum.
+- **glibc**: the binaries are built on Ubuntu 24.04 x86_64. On systems with an
+  old glibc (< 2.39) a failure is possible; the AppImage must be built on the
+  oldest target OS.
+- **GDB** is no longer part of the bundle: ViewTask is patched inside QEMU
+  (`viewtask-local=on`), the backend shrank by ~11 MiB. For the old
+  fallback mode build the backend with `INCLUDE_GDB=1` and run with
+  `SL6801_GDB_PATCH=1`; then `arm-none-eabi-gdb` + ncurses come back into
   `bin/gdb/`.
-- **FUSE**: обычный AppImage-запуск требует `libfuse.so.2`/FUSE. В
-  контейнере/минимальной системе используйте
-  `--appimage-extract-and-run` (каталог распаковки не удаляется).
-- **Sandbox**: AppImage монтируется с `nosuid`, поэтому Chromium запускается
-  с `--no-sandbox`. Renderer изолирован `contextIsolation`, грузит только
-  локальный backend; для локального UI это приемлемо.
-- **GPU**: по умолчанию выключен; `SL6801_GPU=1` включает аппаратный путь.
-- **Звук**: QEMU отдаёт PCM через socket в GUI-процесс; для слышимого
-  воспроизведения нужен рабочий ALSA/PulseAudio в системе, но QEMU-бинарь
-  от него больше не зависит.
-- **Wayland**: проверено на X11; Electron запускается с
-  `ELECTRON_OZONE_PLATFORM_HINT=auto`, на Wayland должен идти через
+- **FUSE**: a normal AppImage launch requires `libfuse.so.2`/FUSE. In a
+  container/minimal system use
+  `--appimage-extract-and-run` (the unpack directory is not deleted).
+- **Sandbox**: the AppImage is mounted with `nosuid`, therefore Chromium is launched
+  with `--no-sandbox`. The renderer is isolated by `contextIsolation`, loads only
+  the local backend; for a local UI this is acceptable.
+- **GPU**: off by default; `SL6801_GPU=1` enables the hardware path.
+- **Sound**: QEMU delivers PCM through a socket to the GUI process; audible
+  playback requires working ALSA/PulseAudio in the system, but the QEMU binary
+  no longer depends on it.
+- **Wayland**: verified on X11; Electron is launched with
+  `ELECTRON_OZONE_PLATFORM_HINT=auto`, on Wayland it should go through
   XWayland/ozone.
 
-### Файлы
+### Files
 
 ```
 emulator/standalone/
-  electron/main.js          # Electron shell: backend sidecar, окно, IPC save, shutdown
+  electron/main.js          # Electron shell: backend sidecar, window, IPC save, shutdown
   electron/preload.js       # contextBridge: window.slShell.saveFile
   electron/package.json
-  electron/splash.html      # заставка на время старта backend
+  electron/splash.html      # splash while the backend starts
   appimage/build_appimage.sh
   appimage/AppRun
   appimage/smartlink-sl6801.desktop
   appimage/smartlink-sl6801.svg
-  appimage/smartlink-sl6801.png   # генерируется при сборке
+  appimage/smartlink-sl6801.png   # generated at build time
   dist/SL6801-Station-x86_64.AppImage
 ```
 
 ---
 
-## 2. PyInstaller onedir (backend / отладочный вариант)
+## 2. PyInstaller onedir (backend / debug option)
 
-Сборка каталога:
+Building the directory:
 
 ```bash
 ./emulator/standalone/build.sh
 ```
 
-Первый запуск создаёт venv `/tmp/opencode/pyi-venv` (или `PYI_VENV=...`)
-и ставит `pyinstaller`, `pillow`.
+The first launch creates the venv `/tmp/opencode/pyi-venv` (or `PYI_VENV=...`)
+and installs `pyinstaller`, `pillow`.
 
-Результат:
+Result:
 
 ```
 emulator/standalone/dist/sl6801-gui/
-  sl6801-gui            # лаунчер (server.py + runner + hw)
+  sl6801-gui            # launcher (server.py + runner + hw)
   _internal/            # Python, Pillow
   data/
     gui/static/         # HTML/CSS/JS
@@ -268,26 +270,26 @@ emulator/standalone/dist/sl6801-gui/
     emulator/scripts/   # m2_tasks_local.gdb
     emulator/tools/     # inspect_dump.py
   bin/qemu-system-arm   # wrapper: portable QEMU + bundled libs
-  bin/qemu-portable/    # bin/lib/share portable-сборки
+  bin/qemu-portable/    # bin/lib/share of the portable build
   run/                  # flash-nv, switches, screenshots, audio
 ```
 
-`bin/gdb/` отсутствует по умолчанию (QEMU-side ViewTask patch); для старого
-режима соберите с `INCLUDE_GDB=1`.
+`bin/gdb/` is absent by default (QEMU-side ViewTask patch); for the old
+mode build with `INCLUDE_GDB=1`.
 
-Запуск:
+Launch:
 
 ```bash
 ./emulator/standalone/dist/sl6801-gui/sl6801-gui --no-open --port 8899
-# затем открыть http://127.0.0.1:8899/
+# then open http://127.0.0.1:8899/
 ```
 
-Без `--no-open` лаунчер откроет браузер. Опция `--app` (chromeless Chrome)
-работает как в обычном `./gui` — это отдельный режим, AppImage его не
-использует.
+Without `--no-open` the launcher opens the browser. The `--app` option (chromeless Chrome)
+works as in a regular `./gui` — it is a separate mode, the AppImage does not
+use it.
 
-Ограничения PyInstaller-каталога:
+Limitations of the PyInstaller directory:
 
-- QEMU зависит от системных библиотек (glib, libasound и т.д.);
-- GDB нужен только для boot-патча ViewTask (по умолчанию не входит);
-- для переноса на другую машину нужна совместимая glibc/glib.
+- QEMU depends on system libraries (glib, libasound, etc.);
+- GDB is needed only for the ViewTask boot patch (not included by default);
+- porting to another machine requires a compatible glibc/glib.

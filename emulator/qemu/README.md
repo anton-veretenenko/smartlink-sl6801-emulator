@@ -32,15 +32,15 @@ Properties:
 -machine smartlink-sl6801,rom-stub=rom_stub.bin,flash=dump_patched.bin,trampolines=trampolines.bin
 ```
 
-- `rom` — реальный mask ROM, загружается в `0x0..0x5C000` с приоритетом
-  над flash-алиасом; CPU может сброситься с настоящей таблицы векторов.
-- `rom-stub` — synthetic reset stub, загружается в `0x10000000`; при его
-  наличии CPU сбрасывается через него.
-- `flash` — SPI NOR, загружается в XIP `0x00C00000`; низкий алиас
-  остаётся видимым выше ROM.
-- `trampolines` — только для M1 fallback, `0x0086C000`.
+- `rom` — the real mask ROM, loaded at `0x0..0x5C000` with priority over
+  the flash alias; the CPU can reset from the real vector table.
+- `rom-stub` — synthetic reset stub, loaded at `0x10000000`; when present the
+  CPU resets through it.
+- `flash` — SPI NOR, loaded into the XIP window `0x00C00000`; the low alias
+  stays visible above the ROM.
+- `trampolines` — legacy debug path only, `0x0086C000`.
 
-`build_qemu_m1.sh` собирает машину для M1 и M2; имя историческое.
+`build_qemu_m1.sh` builds the machine; the `m1` in the name is historical.
 
 ## Build
 
