@@ -293,6 +293,11 @@ DSP-заглушки), но не к дампу на диске.
 ./emulator/standalone/appimage/build_appimage.sh
 ```
 
+При первой сборке скачиваются QEMU 8.2.2 (~124 МБ), Electron 45.2.3
+(~100 МБ) и appimagetool (~10 МБ); они кэшируются в `emulator/qemu/work/`
+и `emulator/standalone/.cache/`. Точные ссылки, пути кэша и переменные для
+локальных копий — в [`docs/BUILD.md`](docs/BUILD.md).
+
 Публичная сборка AppImage **не включает** дампы. Для личной сборки с
 дампами:
 

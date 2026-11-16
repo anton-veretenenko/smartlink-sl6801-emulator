@@ -59,10 +59,16 @@ if [ ! -f "$ELECTRON_SRC/electron" ]; then
         case "$ELECTRON_ZIP" in
             /opt/tools/*) ELECTRON_ZIP="$CACHE/electron-v${ELECTRON_VERSION}-linux-x64.zip" ;;
         esac
-        log "downloading Electron $ELECTRON_VERSION"
-        curl -fL --retry 3 \
+        log "downloading Electron $ELECTRON_VERSION (~100 MB)"
+        if ! curl -fL --retry 3 \
             -o "$ELECTRON_ZIP.part" \
-            "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/electron-v${ELECTRON_VERSION}-linux-x64.zip"
+            "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/electron-v${ELECTRON_VERSION}-linux-x64.zip"; then
+            rm -f "$ELECTRON_ZIP.part"
+            die "could not download Electron $ELECTRON_VERSION.
+  Get electron-v${ELECTRON_VERSION}-linux-x64.zip from
+  https://github.com/electron/electron/releases/tag/v${ELECTRON_VERSION}
+  and re-run with ELECTRON_ZIP=/path/to/electron-v${ELECTRON_VERSION}-linux-x64.zip"
+        fi
         mv "$ELECTRON_ZIP.part" "$ELECTRON_ZIP"
     fi
     log "unpacking Electron from $ELECTRON_ZIP"
@@ -79,10 +85,16 @@ if [ ! -x "$APPIMAGETOOL" ]; then
     case "$APPIMAGETOOL" in
         /opt/tools/*) APPIMAGETOOL="$CACHE/appimagetool-x86_64.AppImage" ;;
     esac
-    log "downloading appimagetool"
-    curl -fL --retry 3 \
+    log "downloading appimagetool (~10 MB)"
+    if ! curl -fL --retry 3 \
         -o "$APPIMAGETOOL.part" \
-        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"; then
+        rm -f "$APPIMAGETOOL.part"
+        die "could not download appimagetool.
+  Get appimagetool-x86_64.AppImage from
+  https://github.com/AppImage/appimagetool/releases (continuous)
+  and re-run with APPIMAGETOOL=/path/to/appimagetool-x86_64.AppImage"
+    fi
     mv "$APPIMAGETOOL.part" "$APPIMAGETOOL"
     chmod +x "$APPIMAGETOOL"
 fi

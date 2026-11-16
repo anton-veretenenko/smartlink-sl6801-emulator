@@ -3,10 +3,35 @@
 ## Prerequisites
 
 - Linux x86_64, Python 3.11+, GNU Make, `arm-none-eabi-gcc` 13.3
-- `squashfs-tools`, `curl`, `unzip` for the AppImage
-- QEMU built from the patched source in `emulator/qemu` (the build script
-  does this)
+  (for the ROM stub; the bundled toolchain path is used when present,
+  otherwise `arm-none-eabi-gcc` from `PATH`)
+- `curl`, `unzip`, `squashfs-tools` for the AppImage
+- network access on the first build (QEMU, Electron and appimagetool are
+  downloaded once and cached)
 - A **dump of your own device**; vendor firmware/ROM are not in this repo
+
+## Where the dependencies come from
+
+Nothing third-party is committed to this repository. The build scripts fetch
+what they need once and keep it in git-ignored directories:
+
+| Dependency | Version | Fetched from | Cached at | Override |
+|---|---|---|---|---|
+| QEMU source | 8.2.2 | `download.qemu.org` | `emulator/qemu/work/qemu-8.2.2/` | `QEMU_TARBALL=/path/qemu-8.2.2.tar.xz` |
+| Electron runtime | 45.2.3 | GitHub `electron/electron` releases | `emulator/standalone/.cache/` | `ELECTRON_ZIP=/path/electron-…zip` |
+| appimagetool | continuous | GitHub `AppImage/appimagetool` | `emulator/standalone/.cache/` | `APPIMAGETOOL=/path/appimagetool-x86_64.AppImage` |
+
+The QEMU tarball is also picked up from `tools/qemu/qemu-8.2.2.tar.xz` if you
+pre-download it. The patch applied to QEMU lives in `emulator/qemu`; the
+build needs `gcc`, `make`, `meson` and `ninja` (the script installs
+`meson`/`ninja` into `~/.local` if they are missing) and about 1.5 GB of
+disk in `emulator/qemu/work/`.
+
+If a download fails, the script stops with the exact URL and the environment
+variable to point at a local copy.
+
+Remove `emulator/qemu/work/`, `emulator/standalone/.cache/`,
+`emulator/standalone/{build,dist}/` to reclaim the space.
 
 ## 1. Dump your player
 

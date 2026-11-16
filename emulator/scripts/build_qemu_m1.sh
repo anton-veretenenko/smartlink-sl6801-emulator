@@ -51,9 +51,18 @@ if [ "${FRESH_QEMU:-0}" = "1" ] || [ ! -d "$SRC" ] || \
         echo "Using QEMU $QEMU_VERSION source from /opt/tools/qemu/"
         cp -a "/opt/tools/qemu/qemu-$QEMU_VERSION.tar.xz" "$TARBALL"
     elif [ ! -f "$TARBALL" ]; then
-        echo "Downloading QEMU $QEMU_VERSION..."
-        curl -L --fail --retry 3 -o "$TARBALL" \
-            "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"
+        echo "Downloading QEMU $QEMU_VERSION (~124 MB)..."
+        if ! curl -L --fail --retry 3 -o "$TARBALL" \
+            "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"; then
+            rm -f "$TARBALL"
+            cat >&2 <<MSG
+ERROR: could not download QEMU $QEMU_VERSION.
+  Get it from https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz and either
+    - put it at tools/qemu/qemu-$QEMU_VERSION.tar.xz, or
+    - re-run with QEMU_TARBALL=/path/to/qemu-$QEMU_VERSION.tar.xz
+MSG
+            exit 1
+        fi
     fi
 
     echo "Extracting QEMU $QEMU_VERSION..."

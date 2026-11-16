@@ -289,6 +289,11 @@ wakeups, DSP stubs), never to the dump on disk.
 ./emulator/standalone/appimage/build_appimage.sh
 ```
 
+The first build downloads QEMU 8.2.2 (~124 MB), Electron 45.2.3 (~100 MB)
+and appimagetool (~10 MB); they are cached under `emulator/qemu/work/` and
+`emulator/standalone/.cache/`. Exact URLs, cache paths and the environment
+variables for using local copies are in [`docs/BUILD.md`](docs/BUILD.md).
+
 Public AppImage builds **do not** include dumps by default. For a personal
 build with your dumps embedded:
 
