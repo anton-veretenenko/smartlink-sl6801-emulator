@@ -15,7 +15,8 @@ git clone https://github.com/anton-veretenenko/smartlink_flash
 cd smartlink_flash
 make
 # bootloader mode: power off, hold the boot key, plug USB
-sudo ./smtlink_dump init flash_id read_flash 0 2M dump.bin
+# chunked, resumable, with USB retries
+sudo python3 dump_chunks.py --out dump.bin --start 0 --end 0x200000
 ```
 
 You also need the mask ROM (it is inside the SoC, not in the flash dump):
@@ -42,8 +43,8 @@ sudo ./smtlink_dump --id 301a:2801 read_mem 0 0x5C000 rom.bin
 ./emulator/standalone/appimage/build_appimage.sh
 ```
 
-The public AppImage must not contain `rom.bin`, `dump.bin` or
-`bank_00400000.bin`.
+The shipped AppImage contains no `rom.bin`, `dump.bin` or
+`bank_00400000.bin`: the user provides them on first run.
 
 ## 4. First run without dumps
 
@@ -64,7 +65,7 @@ embedded:
 SL6801_BUNDLE_DUMPS=1 ./emulator/standalone/build.sh
 ```
 
-Do not publish such an image.
+Keep such an image private.
 
 ## 5. Tests
 

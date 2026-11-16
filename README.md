@@ -296,7 +296,7 @@ build with your dumps embedded:
 SL6801_BUNDLE_DUMPS=1 ./emulator/standalone/build.sh
 ```
 
-Do not upload such a personal AppImage to a public release. See
+Keep such a personal image private. See
 [`docs/BUILD.md`](docs/BUILD.md).
 
 ## Legal

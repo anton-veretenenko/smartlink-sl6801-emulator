@@ -10,9 +10,16 @@
 # Output: build/rom_stub.bin
 
 TOOLCHAIN ?= $(abspath ../../tools/arm-toolchain/arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-eabi)
+# Use the bundled toolchain when present, otherwise whatever is in PATH.
+ifeq ($(wildcard $(TOOLCHAIN)/bin/arm-none-eabi-gcc),)
+CC        := arm-none-eabi-gcc
+OBJCOPY   := arm-none-eabi-objcopy
+SIZE      := arm-none-eabi-size
+else
 CC        := $(TOOLCHAIN)/bin/arm-none-eabi-gcc
 OBJCOPY   := $(TOOLCHAIN)/bin/arm-none-eabi-objcopy
 SIZE      := $(TOOLCHAIN)/bin/arm-none-eabi-size
+endif
 BUILD     := build
 TARGET    := $(BUILD)/rom_stub.elf
 BIN       := $(BUILD)/rom_stub.bin
