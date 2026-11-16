@@ -287,8 +287,15 @@ DSP-заглушки), но не к дампу на диске.
 ```bash
 ./gui                         # dev-сервер + QEMU
 ./gui --port 8793 --no-open
+```
 
-# desktop-бандл и AppImage
+Сборка AppImage — два варианта:
+
+```bash
+# A. Docker (рекомендуется): воспроизводимая сборка на Ubuntu 20.04
+./emulator/standalone/docker/build.sh
+
+# B. нативно: те же скрипты на хосте
 ./emulator/standalone/build.sh
 ./emulator/standalone/appimage/build_appimage.sh
 ```

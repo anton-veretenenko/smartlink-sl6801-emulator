@@ -283,8 +283,15 @@ wakeups, DSP stubs), never to the dump on disk.
 ```bash
 ./gui                         # development server + QEMU
 ./gui --port 8793 --no-open
+```
 
-# desktop bundle and AppImage
+Build the AppImage — two options:
+
+```bash
+# A. Docker (recommended): reproducible Ubuntu 20.04 build, one command
+./emulator/standalone/docker/build.sh
+
+# B. native: the same scripts on the host
 ./emulator/standalone/build.sh
 ./emulator/standalone/appimage/build_appimage.sh
 ```

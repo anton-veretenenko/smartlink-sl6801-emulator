@@ -1,0 +1,4 @@
+# Docker build outputs
+out/
+work/
+*.log

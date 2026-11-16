@@ -1,0 +1,54 @@
+# Minimal runtime image used to smoke-test the built artifacts.
+#
+# It contains no build tools, no repo and no Python/Qt/GTK from the host:
+# only the libraries an Electron/Chromium window needs plus curl and Xvfb.
+# The PyInstaller backend is tested in this image *without* any extra
+# libraries, proving that the portable QEMU bundle is self-contained.
+ARG BASE_IMAGE=ubuntu:20.04
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        file \
+        python3 \
+        xvfb \
+        xauth \
+        libgtk-3-0 \
+        libnss3 \
+        libxss1 \
+        libasound2 \
+        libgbm1 \
+        libdrm2 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxrandr2 \
+        libxfixes3 \
+        libxrender1 \
+        libxext6 \
+        libxi6 \
+        libxtst6 \
+        libxkbcommon0 \
+        libatk1.0-0 \
+        libatk-bridge2.0-0 \
+        libcups2 \
+        libpango-1.0-0 \
+        libdbus-1-3 \
+        libexpat1 \
+        libuuid1 \
+        libsecret-1-0 \
+        libnotify4 \
+        libglib2.0-0 \
+        zlib1g \
+        fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY test-in-container.sh /usr/local/bin/test-sl6801
+RUN chmod 0755 /usr/local/bin/test-sl6801
+
+WORKDIR /tmp
+CMD ["/bin/bash"]

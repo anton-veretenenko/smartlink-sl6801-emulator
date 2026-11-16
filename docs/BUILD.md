@@ -1,6 +1,20 @@
 # Build and run
 
+There are two ways to build the AppImage:
+
+- **Docker** — one command, reproducible, Ubuntu 20.04 / glibc 2.31; the
+  result runs on 20.04, 22.04, 24.04 and most x86_64 distributions.
+  Recommended for anything you share or publish.
+- **Native** — the same scripts on the host; needed if you want to work on
+  the emulator itself (`./gui`, QEMU rebuilds, GDB).
+
 ## Prerequisites
+
+**Docker path:** Docker (any recent version) and network access on the first
+build. Nothing else: the image brings gcc, meson, ninja, Python, PyInstaller
+and squashfs-tools.
+
+**Native path:**
 
 - Linux x86_64, Python 3.11+, GNU Make, `arm-none-eabi-gcc` 13.3
   (for the ROM stub; the bundled toolchain path is used when present,
@@ -8,30 +22,32 @@
 - `curl`, `unzip`, `squashfs-tools` for the AppImage
 - network access on the first build (QEMU, Electron and appimagetool are
   downloaded once and cached)
-- A **dump of your own device**; vendor firmware/ROM are not in this repo
+
+Both paths need a **dump of your own device**; vendor firmware/ROM are not
+in this repo.
 
 ## Where the dependencies come from
 
-Nothing third-party is committed to this repository. The build scripts fetch
-what they need once and keep it in git-ignored directories:
+Nothing third-party is committed. Both paths download QEMU, Electron and
+appimagetool once and keep them in git-ignored directories.
 
-| Dependency | Version | Fetched from | Cached at | Override |
+| Dependency | Version | Fetched from | Native cache | Docker cache |
 |---|---|---|---|---|
-| QEMU source | 8.2.2 | `download.qemu.org` | `emulator/qemu/work/qemu-8.2.2/` | `QEMU_TARBALL=/path/qemu-8.2.2.tar.xz` |
-| Electron runtime | 45.2.3 | GitHub `electron/electron` releases | `emulator/standalone/.cache/` | `ELECTRON_ZIP=/path/electron-…zip` |
-| appimagetool | continuous | GitHub `AppImage/appimagetool` | `emulator/standalone/.cache/` | `APPIMAGETOOL=/path/appimagetool-x86_64.AppImage` |
+| QEMU source | 8.2.2 | `download.qemu.org` | `emulator/qemu/work/` | `tools/qemu/` |
+| Electron runtime | 45.2.3 | GitHub `electron/electron` releases | `emulator/standalone/.cache/` | `tools/electron-runtime/` |
+| appimagetool | continuous | GitHub `AppImage/appimagetool` | `emulator/standalone/.cache/` | `tools/appimagetool/` |
 
-The QEMU tarball is also picked up from `tools/qemu/qemu-8.2.2.tar.xz` if you
-pre-download it. The patch applied to QEMU lives in `emulator/qemu`; the
-build needs `gcc`, `make`, `meson` and `ninja` (the script installs
-`meson`/`ninja` into `~/.local` if they are missing) and about 1.5 GB of
-disk in `emulator/qemu/work/`.
+The QEMU patch lives in `emulator/qemu`; QEMU is rebuilt from the tarball on
+every Docker build. Native builds also need `gcc`, `make`, `meson` and
+`ninja` (the script installs `meson`/`ninja` into `~/.local` when missing)
+and about 1.5 GB of disk in `emulator/qemu/work/`.
 
-If a download fails, the script stops with the exact URL and the environment
-variable to point at a local copy.
+A failed download stops the build with the URL and the variable to point at
+a local copy (`QEMU_TARBALL=`, `ELECTRON_ZIP=`, `APPIMAGETOOL=`).
 
 Remove `emulator/qemu/work/`, `emulator/standalone/.cache/`,
-`emulator/standalone/{build,dist}/` to reclaim the space.
+`emulator/standalone/{build,dist}/`, `tools/` and
+`emulator/standalone/docker/out/` to reclaim the space.
 
 ## 1. Dump your player
 
@@ -54,28 +70,53 @@ sudo ./smtlink_dump --id 301a:2801 read_mem 0 0x5C000 rom.bin
 
 `bank_00400000.bin` is not required. Do not commit any of these files.
 
-## 2. Emulator GUI (development)
+## 2. Run the emulator (development)
 
 ```bash
 ./gui                 # starts the HTTP server + QEMU
 ./gui --port 8793 --no-open
 ```
 
-## 3. Desktop bundle / AppImage
+This is the native path: it uses `emulator/qemu/work/qemu-8.2.2` and builds
+QEMU on first use.
+
+## 3. Build the AppImage
+
+### Option A — Docker (recommended)
+
+```bash
+./emulator/standalone/docker/build.sh
+```
+
+The script builds the toolchain image once (Ubuntu 20.04), copies the working
+tree into a scratch dir, downloads QEMU/Electron/appimagetool into `tools/`
+on the host, mounts them read-only into the container, rebuilds QEMU from the
+patch and writes artifacts to `emulator/standalone/docker/out/<image>/`:
+
+```
+SL6801-Station-x86_64.AppImage
+SL6801-Station-x86_64.AppImage.sha256
+sl6801-gui.tar.gz            # onedir PyInstaller bundle
+manifest.txt
+```
+
+Useful knobs: `BASE_IMAGE=ubuntu:22.04`, `REBUILD_IMAGE=1`, `NO_CACHE=1`,
+`JOBS=…`, `KEEP_WORK=1`, `OUT_DIR=…`.
+
+### Option B — native
 
 ```bash
 ./emulator/standalone/build.sh
 ./emulator/standalone/appimage/build_appimage.sh
 ```
 
-The shipped AppImage contains no `rom.bin`, `dump.bin` or
-`bank_00400000.bin`: the user provides them on first run.
+Both options produce the same BYOD AppImage: it contains no `rom.bin`,
+`dump.bin` or `bank_00400000.bin`; the user provides them on first run.
 
 ## 4. First run without dumps
 
-If `dump.bin` / `rom.bin` are not bundled, the GUI opens the
-**Bring your own dump** dialog. Select both files or drag them onto the
-window. Sizes:
+The GUI opens the **Bring your own dump** dialog. Select both files or drag
+them onto the window. Sizes:
 
 - `dump.bin` — `2,097,152` bytes (2 MiB SPI NOR);
 - `rom.bin` — `376,832` bytes (`0x5C000` mask ROM).
@@ -95,7 +136,8 @@ Keep such an image private.
 ## 5. Tests
 
 ```bash
-python3 emulator/tests/ui_launcher_test.py
+python3 emulator/tests/ui_launcher_test.py        # needs a running emulator
+./emulator/standalone/docker/test.sh              # AppImage smoke test in Docker
 ```
 
-The test needs a running emulator and a screen; see the script header.
+See the script headers for details.

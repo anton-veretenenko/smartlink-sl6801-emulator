@@ -1,0 +1,8 @@
+# Pinned build-time Python tooling.
+#
+# emulator/standalone/build.sh installs "pyinstaller pillow" only when the venv does
+# not exist yet.  Pre-creating the venv with these pins (see
+# build-in-container.sh) makes repeated builds use exactly the versions the
+# 2026-11-08 artifact was produced with.
+pyinstaller==6.22.3
+pillow==10.4.0

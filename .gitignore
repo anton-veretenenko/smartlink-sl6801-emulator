@@ -31,6 +31,13 @@ emulator/standalone/electron/node_modules/
 emulator/standalone/appimage/build/
 emulator/standalone/appimage/*.AppImage
 
+# Docker build scratch and pre-downloaded host assets
+emulator/standalone/docker/out/
+emulator/standalone/docker/work/
+tools/qemu/
+tools/electron-runtime/
+tools/appimagetool/
+
 # Large/generated media staging
 assets/gifs/*.webm
 assets/gifs/*.mkv
