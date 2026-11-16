@@ -23,6 +23,16 @@ LIBDIR="/tmp/opencode/lib"
 # smartlink_*.c file changed, so a new patch can never be skipped.
 FRESH_QEMU=0 "$ROOT/emulator/scripts/build_qemu_m1.sh"
 
+# The synthetic ROM stub is a build product, not a committed file.
+if [ ! -s "$ROOT/emulator/firmware/build/rom_stub.bin" ]; then
+    echo "[standalone] building rom_stub.bin"
+    if ! make -C "$ROOT/emulator/firmware"; then
+        echo "[standalone] failed to build rom_stub.bin; install arm-none-eabi-gcc" >&2
+        echo "             (or pass TOOLCHAIN=/path/to/arm-none-eabi)" >&2
+        exit 1
+    fi
+fi
+
 if [ ! -x "$VENV/bin/pyinstaller" ]; then
     echo "[standalone] creating venv $VENV"
     python3 -m venv "$VENV"

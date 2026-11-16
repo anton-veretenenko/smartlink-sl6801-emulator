@@ -19,6 +19,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Build dependencies:
 #   * QEMU: gcc/ninja/meson/pkg-config/glib/zlib/libfdt
+#   * ROM stub: gcc-arm-none-eabi + binutils-arm-none-eabi
 #   * PyInstaller: python3 + venv (the venv itself is created at build time
 #     under /tmp so the image stays small)
 #   * AppImage staging: squashfs-tools (mksquashfs), unzip, curl
@@ -29,6 +30,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # --appimage-extract-and-run as well.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
+        gcc-arm-none-eabi \
+        binutils-arm-none-eabi \
         binutils \
         ca-certificates \
         curl \

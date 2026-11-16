@@ -16,9 +16,10 @@ and squashfs-tools.
 
 **Native path:**
 
-- Linux x86_64, Python 3.11+, GNU Make, `arm-none-eabi-gcc` 13.3
-  (for the ROM stub; the bundled toolchain path is used when present,
-  otherwise `arm-none-eabi-gcc` from `PATH`)
+- Linux x86_64, Python 3.11+, GNU Make, `arm-none-eabi-gcc` + `objcopy`
+  (for the ROM stub; taken from `PATH`, or point `TOOLCHAIN=` at a
+  toolchain directory, e.g.
+  `TOOLCHAIN=/opt/arm-gnu-toolchain-13.3 ./emulator/standalone/build.sh`)
 - `curl`, `unzip`, `squashfs-tools` for the AppImage
 - network access on the first build (QEMU, Electron and appimagetool are
   downloaded once and cached)
@@ -88,10 +89,11 @@ QEMU on first use.
 ./emulator/standalone/docker/build.sh
 ```
 
-The script builds the toolchain image once (Ubuntu 20.04), copies the working
-tree into a scratch dir, downloads QEMU/Electron/appimagetool into `tools/`
-on the host, mounts them read-only into the container, rebuilds QEMU from the
-patch and writes artifacts to `emulator/standalone/docker/out/<image>/`:
+The script builds the toolchain image once (Ubuntu 20.04 with gcc, meson,
+ninja, Python, PyInstaller and `gcc-arm-none-eabi`), copies the working tree
+into a scratch dir, downloads QEMU/Electron/appimagetool into `tools/` on the
+host, mounts them read-only into the container, rebuilds QEMU from the patch
+and writes artifacts to `emulator/standalone/docker/out/<image>/`:
 
 ```
 SL6801-Station-x86_64.AppImage
