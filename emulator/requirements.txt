@@ -1,0 +1,5 @@
+# Python tooling for the emulator subproject.
+#   pip install --user -r emulator/requirements.txt
+capstone>=5.0
+keystone-engine>=0.9
+PyYAML>=6.0

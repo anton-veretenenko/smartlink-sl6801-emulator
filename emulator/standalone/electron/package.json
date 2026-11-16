@@ -1,0 +1,10 @@
+{
+  "name": "smartlink-sl6801",
+  "productName": "Smartlink SL6801",
+  "version": "1.0.0",
+  "description": "SL6801 emulator console with embedded Chromium UI",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT",
+  "author": "Smartlink reverse engineering project"
+}

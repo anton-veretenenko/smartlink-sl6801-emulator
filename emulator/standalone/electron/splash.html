@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="color-scheme" content="dark"/>
+<title>SL6801</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    place-items: center;
+    background:
+      radial-gradient(1200px 700px at 20% -10%, #14243a 0%, transparent 60%),
+      radial-gradient(900px 600px at 110% 110%, #2a1024 0%, transparent 55%),
+      #07090d;
+    color: #dfe9f5;
+    font-family: "DejaVu Sans", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  .card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    padding: 42px 56px;
+    border: 1px solid rgba(126, 231, 255, .22);
+    border-radius: 22px;
+    background: rgba(10, 15, 24, .72);
+    box-shadow: 0 30px 80px rgba(0, 0, 0, .55), inset 0 0 60px rgba(126, 231, 255, .03);
+  }
+  .logo {
+    font-size: 54px;
+    font-weight: 800;
+    letter-spacing: 4px;
+    color: #7fe7ff;
+    text-shadow: 0 0 24px rgba(127, 231, 255, .45);
+  }
+  .logo span { color: #ff8a3d; }
+  .sub {
+    font-size: 12px;
+    letter-spacing: 3.5px;
+    color: #7d8ea3;
+    text-transform: uppercase;
+  }
+  .bar {
+    width: 260px;
+    height: 4px;
+    border-radius: 4px;
+    background: #16202e;
+    overflow: hidden;
+  }
+  .bar i {
+    display: block;
+    width: 40%;
+    height: 100%;
+    border-radius: 4px;
+    background: linear-gradient(90deg, #7fe7ff, #ff8a3d);
+    animation: slide 1.3s ease-in-out infinite;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(360%); }
+  }
+  .hint { font-size: 12px; color: #58697d; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">SL<span>6801</span></div>
+    <div class="sub">Emulator Console</div>
+    <div class="bar"><i></i></div>
+    <div class="hint">starting embedded backend &amp; QEMU…</div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,44 @@
+# Architecture
+
+## Boot chain
+
+```
+mask ROM
+  -> HLKJ bootloader (RAM 0x00804C00, entry 0x00820001)
+     -> FIRM image (XIP 0x00C00000)
+        -> RAM block + XIP application
+```
+
+The bootloader checks the `HLKJ`/`CONFIG` headers and CRC16. The stock
+image contains UI, media and Bluetooth code in one address space; there is
+no separate SDK partition.
+
+## Emulator
+
+`emulator/qemu/smartlink_sl6801.c` implements the machine:
+
+- CPU and SRAM windows, SPI NOR flash, mask ROM load;
+- LCD controller and DCS parser (`CASET`, `RASET`, `RAMWR`, ...);
+- touch (CST726/CST816D over I²C);
+- SD/MMC and FatFs block device;
+- audio DMA and codec, PCM tap to the host;
+- key ADC, PMU/CPLD, RTC, backlight;
+- QOM properties and GUI API for switches, keys, screenshots, audio.
+
+## GUI
+
+`emulator/gui` is a Python HTTP server with a vanilla JS frontend. It serves
+the live framebuffer, exposes switches and key/touch injection, records
+audio, captures PNG screenshots and records video via the browser.
+
+## Stock firmware
+
+The stock image is a single XIP monolith: FreeRTOS, LVGL 8, FatFs, media
+codecs and the Bluetooth host stack. The emulator does not modify the image
+on disk; it applies a few volatile patches in guest RAM at boot (ViewTask /
+context-2 wakeups, DSP write stubs) so the single-core model can run it.
+
+## Firmware project
+
+The custom firmware is a separate project and is not part of this
+repository.

@@ -1,0 +1,25 @@
+#!/bin/sh
+# AppRun for the SL6801 AppImage.
+#
+# The AppImage is mounted read-only (squashfs); the Python backend writes all
+# mutable state to $XDG_DATA_HOME/sl6801.  Chromium's setuid sandbox cannot be
+# used from a FUSE mount because the mount is nosuid, hence --no-sandbox.
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$HERE}"
+export SL6801_APPDIR="$APPDIR"
+
+export ELECTRON_DISABLE_SANDBOX=1
+export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
+
+# Software rendering is the safe default: the UI is a small 128x160
+# framebuffer plus DOM, and Chromium's GPU process is fragile on some
+# drivers/VMs.  Set SL6801_GPU=1 to opt into hardware acceleration.
+if [ "${SL6801_GPU:-0}" = "1" ]; then
+    :
+else
+    set -- --disable-gpu --disable-gpu-compositing "$@"
+fi
+
+exec "$APPDIR/usr/lib/smartlink-sl6801/electron" --no-sandbox "$@"

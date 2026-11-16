@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<meta content="dark" name="color-scheme"/>
+<title>SL6801 // EMULATOR CONSOLE</title>
+<link href="/favicon.ico" rel="icon" type="image/svg+xml"/>
+<link href="/static/styles.css?v=4" rel="stylesheet"/>
+</head>
+<body data-state="stopped">
+<div aria-hidden="true" class="backdrop">
+<div class="backdrop-glow"></div>
+<div class="grid-plane"></div>
+</div>
+<header class="topbar">
+<div class="brand">
+<div aria-hidden="true" class="brand-badge">SL</div>
+<div class="brand-copy">
+<h1>SL6801 <span class="slash">//</span> EMULATOR CONSOLE</h1>
+<p>ANTON VERETENENKO · HARDWARE REVERSE ENGINEERING · veretenenko.ru</p>
+</div>
+</div>
+
+<div aria-label="Live status" class="top-chips" id="top-chips"></div>
+</header>
+<main class="console"><div class="panel transport">
+<div class="panel-title"><span>MAIN CONTROL</span><i></i></div>
+<div class="transport-grid">
+<button class="big-btn accent-green" id="btn-start" type="button">
+<span class="big-icon">▶</span><span class="big-label">START</span>
+<small>BOOT QEMU</small>
+</button>
+<button class="big-btn accent-magenta" id="btn-stop" type="button">
+<span class="big-icon">■</span><span class="big-label">STOP</span>
+<small>HALT VM</small>
+</button>
+<button class="big-btn accent-cyan" id="btn-restart" type="button">
+<span class="big-icon">↻</span><span class="big-label">RESTART</span>
+<small>COLD BOOT</small>
+</button>
+<button class="big-btn accent-amber" id="btn-shot" type="button">
+<span class="big-icon">◎</span><span class="big-label">SCREENSHOT</span>
+<small>DOWNLOAD PNG</small>
+</button>
+<button aria-pressed="false" class="big-btn accent-red record-btn" disabled="" id="btn-record" type="button">
+<span class="big-icon" id="rec-icon">●</span><span class="big-label" id="rec-label">REC</span>
+<small id="rec-sub">CAPTURE SCREEN</small>
+</button>
+</div>
+</div><section class="device-col">
+<div class="device-shell">
+<span aria-hidden="true" class="device-accent"></span>
+<div class="device-head">
+<span class="wordmark">SMARTLINK</span>
+<span class="model">SL-6801</span>
+<span class="device-tag">128 × 160</span>
+</div>
+<div class="screen-bay">
+<div class="screen-frame">
+<canvas aria-label="SL6801 128 by 160 device screen" height="160" id="screen" width="128"></canvas>
+<div aria-live="polite" class="screen-sleep" id="screen-sleep" hidden>
+<img alt="Sleeping marine iguana with headphones" class="sleep-img" src="/static/img/iguana_sleep.png"/>
+<div class="sleep-copy">
+<b>SLEEP MODE</b>
+<small>PRESS POWER TO WAKE</small>
+</div>
+</div>
+<div aria-live="polite" class="screen-poweroff" id="screen-poweroff" hidden>
+<img alt="Sleeping marine iguana with headphones" class="sleep-img" src="/static/img/iguana_poweroff.png"/>
+<div class="sleep-copy poweroff-copy">
+<b>POWER OFF</b>
+<small>PRESS POWER</small>
+</div>
+</div>
+<div class="screen-idle" id="screen-idle" hidden>
+<img src="/static/img/iguana_stopped.png" alt="Sleeping marine iguana with headphones">
+<div class="screen-idle-cap">
+<b id="idle-caption">EMULATOR STOPPED</b>
+</div>
+</div>
+<div class="screen-empty" id="screen-empty">
+<span>NO SIGNAL</span>
+<small>QEMU OFFLINE</small>
+</div>
+<div class="touch-dot" id="touch-dot" hidden></div>
+<div class="drop-overlay" id="drop-overlay" hidden>
+<b>DROP dump.bin / rom.bin</b>
+<span>release to load firmware dumps</span>
+</div>
+</div>
+</div>
+<div class="device-foot">
+<div class="led-row">
+<span aria-hidden="true" class="led" id="led"></span>
+<span id="led-label">STANDBY</span>
+</div>
+<div class="foot-drop"><span>DROP FIRMWARE .BIN</span><em class="drop-chip">DROP</em></div>
+<div aria-hidden="true" class="grille">
+<span></span><span></span><span></span><span></span><span></span>
+<span></span><span></span><span></span><span></span><span></span>
+</div>
+</div>
+</div>
+</section><div class="panel keypanel">
+<div class="panel-title">
+<span>INPUT CONSOLE</span>
+<em class="todo-chip hw">HW</em>
+</div>
+<p class="panel-note">POWER, ←/→ (prev/next), OK and VOL +/− are injected into QEMU; other keys are logged until their key-ADC mapping is known.</p>
+<div class="key-layout">
+<div aria-label="Directional pad" class="dpad">
+<span></span>
+<button aria-label="Up" class="key key-dir" data-key="up" type="button">
+<span class="glyph">▲</span><span class="cap">UP</span>
+</button>
+<span></span>
+<button aria-label="Left" class="key key-dir" data-key="left" type="button">
+<span class="glyph">◀</span><span class="cap">LEFT</span>
+</button>
+<button aria-label="OK" class="key key-ok" data-key="ok" type="button">
+<span class="glyph">●</span><span class="cap">OK</span>
+</button>
+<button aria-label="Right" class="key key-dir" data-key="right" type="button">
+<span class="glyph">▶</span><span class="cap">RIGHT</span>
+</button>
+<span></span>
+<button aria-label="Down" class="key key-dir" data-key="down" type="button">
+<span class="glyph">▼</span><span class="cap">DOWN</span>
+</button>
+<span></span>
+</div>
+<div class="key-side">
+<div class="key-pair">
+<button class="key accent-amber" data-key="power" type="button">POWER</button>
+<button class="key accent-magenta" data-key="reset" type="button">RESET</button>
+</div>
+<div class="key-pair">
+<button class="key" data-key="menu" type="button">MENU</button>
+<button class="key" data-key="back" type="button">BACK</button>
+</div>
+<div class="volume">
+<button class="key accent-cyan vol-key" data-key="vol_up" type="button">
+<span>VOL</span><b>+</b>
+</button>
+<button class="key accent-cyan vol-key" data-key="vol_down" type="button">
+<span>VOL</span><b>−</b>
+</button>
+</div>
+</div>
+</div>
+<div class="key-readout">
+<span>LAST KEY</span><b id="key-last">—</b>
+<span>HELD</span><b id="key-held">—</b>
+</div>
+<div class="spectrum key-spectrum" id="spectrum-box" title="Click to switch spectrum / history">
+<div class="spectrum-head">
+<span id="spec-title">SPECTRUM · FIRMWARE PCM</span>
+<em class="spec-hint" id="spec-hint">CLICK: HISTORY</em>
+<b id="spec-level">−∞ dB</b>
+<em class="lim" id="spec-limit">LIMIT</em>
+</div>
+<canvas aria-label="Firmware audio spectrum and history" height="72" id="spectrum" width="480"></canvas>
+</div>
+</div>
+<div class="panel hwpanel">
+<div class="panel-title">
+<span>HARDWARE BAY</span>
+<em class="todo-chip">SIMULATED</em>
+<span class="panel-title-actions"><button aria-expanded="true" class="panel-toggle" title="Collapse / expand" type="button">−</button></span></div>
+<div class="hw-list">
+<div class="hw-row" data-row="charging">
+<div class="hw-copy"><span>CHARGING / VBUS</span><small>CPLD PMU VBUS bit</small></div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="true" class="seg" data-switch="charging" role="switch" tabindex="0">
+<button data-val="0" type="button">OFF</button>
+<button data-val="1" type="button">ON</button>
+</div>
+</div>
+<div class="hw-row" data-row="audio">
+<div class="hw-copy"><span>SOUND OUTPUT</span><small id="audio-out-note">Speaker + video soundtrack</small></div>
+<em class="todo-chip tiny hw">HOST</em>
+<div aria-checked="false" class="seg" data-switch="audio" role="switch" tabindex="0">
+<button data-val="0" type="button">MUTE</button>
+<button data-val="1" type="button">ON</button>
+</div>
+</div>
+<div class="hw-row" data-row="headphones">
+<div class="hw-copy"><span>HEADPHONES</span><small>Jack detect / EXTI</small></div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="false" class="seg" data-switch="headphones" role="switch" tabindex="0">
+<button data-val="0" type="button">OUT</button>
+<button data-val="1" type="button">IN</button>
+</div>
+</div>
+<div class="hw-row" data-row="touch">
+<div class="hw-copy"><span>TOUCH INJECTION</span><small>CST816D coordinates</small></div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="true" class="seg" data-switch="touch" role="switch" tabindex="0">
+<button data-val="0" type="button">OFF</button>
+<button data-val="1" type="button">ON</button>
+</div>
+</div>
+<div class="hw-row" data-row="sd_card">
+<div class="hw-copy"><span>SD CARD</span><small>128 MiB FAT32 · restart to attach</small></div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="false" class="seg" data-switch="sd_card" role="switch" tabindex="0">
+<button data-val="0" type="button">EJECT</button>
+<button data-val="1" type="button">INSERT</button>
+</div>
+</div>
+<div class="hw-row" data-row="power">
+<div class="face-label">
+<span class="face-title">DEVICE POWER</span>
+<small>Simulated power rail · not the QEMU Start/Stop switch</small>
+</div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="true" class="seg accent-amber" data-switch="power" role="switch" tabindex="0">
+<button data-val="0" type="button">OFF</button>
+<button data-val="1" type="button">ON</button>
+</div>
+</div>
+<div class="hw-row" data-row="screen_border">
+<div class="hw-copy"><span>RENDER BORDER</span><small>GUI: neon frame around the panel</small></div>
+<em class="todo-chip tiny">UI</em>
+<div aria-checked="false" class="seg" data-switch="screen_border" role="switch" tabindex="0">
+<button data-val="0" type="button">OFF</button>
+<button data-val="1" type="button">ON</button>
+</div>
+</div>
+<div class="hw-row slider-row">
+<div class="hw-copy">
+<span>BATTERY LEVEL</span>
+<small>PMU code 0x2E · 2800 + code × 14.173 mV</small>
+</div>
+<em class="todo-chip tiny hw">HW</em>
+<div class="battery-control">
+<output id="batt-readout">0x55 · 4005 mV · 81%</output>
+<input aria-label="Battery PMU code 0x2E" id="batt-slider" max="127" min="0" step="1" type="range" value="85"/>
+<div class="range-ends"><span>0x00</span><span>0x7F</span></div>
+</div>
+</div>
+<div class="hw-row slider-row" data-row="backlight">
+<div class="hw-copy">
+<span>BACKLIGHT</span>
+<small>PWM3 · 0x40084080+4 · duty = level × 480</small>
+</div>
+<em class="todo-chip tiny hw">HW</em>
+<div class="battery-control backlight-control">
+<output id="bl-readout">100% · ON</output>
+<input aria-label="Backlight brightness 0 to 100 percent" id="bl-slider" max="100" min="0" step="1" type="range" value="100"/>
+<div class="range-ends"><span>OFF</span><span>MAX</span></div>
+</div>
+</div>
+<div class="hw-row slider-row" data-row="volume">
+<div class="hw-copy">
+<span>VOLUME</span>
+<small id="vol-note">Firmware player volume · host gain</small>
+</div>
+<em class="todo-chip tiny hw">HW</em>
+<div class="battery-control backlight-control">
+<output id="vol-readout">70%</output>
+<input aria-label="Volume 0 to 100 percent" id="vol-range" max="100" min="0" step="5" type="range" value="70"/>
+<div class="range-ends"><span>MUTE</span><span>MAX</span></div>
+</div>
+</div>
+<div class="hw-row rtc-row">
+<div class="hw-copy">
+<span>RTC DATE / TIME</span>
+<small>Override for CPLD time registers</small>
+</div>
+<em class="todo-chip tiny hw">HW</em>
+<div class="rtc-control">
+<input aria-label="RTC date and time" autocomplete="off" id="rtc-input" inputmode="numeric" placeholder="YYYY-MM-DD HH:MM:SS" spellcheck="false" type="text"/>
+<button class="mini-btn" id="rtc-apply" type="button">SET</button>
+</div>
+</div>
+<div class="hw-row hw-row-disabled" data-row="usb_host">
+<div class="hw-copy"><span>USB HOST</span><small>Not supported yet</small></div>
+<em class="todo-chip tiny">LATER</em>
+<div class="hw-off">DISABLED</div>
+</div>
+</div>
+<div class="hw-footer">
+<span>BACKEND STATE</span>
+<b id="hw-synced">SYNCED</b>
+<span class="hw-warn">HW hooks: QOM</span>
+</div>
+<div class="hw-legend"><b class="hw">HW</b> = simulated device register via QOM ·
+<b class="ui">UI</b> = display only · <b class="hw">HOST</b> = host audio sink (not a guest register).</div>
+
+</div><section class="panel sdpanel" id="sd-panel" hidden>
+<div class="panel-title">
+<span>VIRTUAL SD CARD</span>
+<em class="sd-badge">128 MiB</em>
+<span aria-live="polite" class="sd-status" data-attached="false" id="sd-status">
+<i aria-hidden="true" class="dot"></i><b id="sd-status-text">EJECTED</b>
+</span>
+<i></i>
+<span class="panel-title-actions">
+<button aria-expanded="true" class="panel-toggle" title="Collapse / expand" type="button">−</button>
+<a class="mini-btn sd-download" download="" hidden="" href="/api/sd/image" id="sd-download" title="Download SD card image">IMAGE</a>
+</span>
+</div>
+<p class="sd-hint" id="sd-hint">turn on SD CARD and restart QEMU to attach</p>
+<div class="sd-layout">
+<div class="sd-meter" id="sd-meter">
+<div class="sd-meter-top"><span>USED</span><b id="sd-used">—</b></div>
+<div aria-hidden="true" class="sd-meter-track"><div class="sd-meter-fill" id="sd-meter-fill"></div></div>
+<div class="sd-meter-meta">
+<span id="sd-usage">— / — · — free</span>
+<span id="sd-cluster">cluster —</span>
+</div>
+</div>
+<div class="sd-browser">
+<div class="sd-toolbar">
+<nav aria-label="SD card path" class="sd-crumbs" id="sd-crumbs"></nav>
+<div class="sd-tools">
+<button class="mini-btn sd-btn" disabled="" id="sd-up" title="Go to parent folder" type="button">↑ UP</button>
+<button class="mini-btn sd-btn" disabled="" id="sd-refresh" title="Refresh listing and stats" type="button">REFRESH</button>
+<button class="mini-btn sd-btn" disabled="" id="sd-mkdir" title="Create folder" type="button">+ FOLDER</button>
+<button class="mini-btn sd-btn sd-btn-danger" disabled="" id="sd-format" title="Format the virtual SD card" type="button">FORMAT</button>
+</div>
+</div>
+<div class="sd-dropzone" id="sd-dropzone">
+<div aria-hidden="true" class="sd-listhead">
+<span></span><span>NAME</span><span>SIZE</span><span>MODIFIED</span><span></span>
+</div>
+<div class="sd-list" id="sd-list" role="list"></div>
+<div class="sd-empty" hidden="" id="sd-empty">NO FILES</div>
+<div class="sd-drop-hint"><b>DROP FILES</b><span>release to upload into the current folder</span></div>
+</div>
+</div>
+</div>
+</section><section class="panel bottom-panel is-collapsed"><div class="panel-title"><span class="title-plain">Telemetry &amp; Log</span><i></i><span class="panel-title-actions"><button aria-expanded="false" class="panel-toggle" title="Collapse / expand" type="button">+</button></span></div><div class="bottom-body"><div class="telem-col"><h3 class="subhead">TELEMETRY</h3><div id="telemetry-chips-slot"><div id="live-chips" aria-label="Live telemetry" class="top-chips telemetry-chips">
+<span class="chip state-chip" data-state="stopped" id="chip-state">
+<i aria-hidden="true" class="dot"></i><b id="chip-state-text">STOPPED</b>
+</span>
+<span class="chip"><span class="chip-label">FPS</span><b id="chip-fps">--</b></span>
+<span class="chip"><span class="chip-label">UPTIME</span><b id="chip-uptime">--</b></span>
+<span class="chip"><span class="chip-label">HOST RTC</span><b id="chip-clock">--:--:--</b></span>
+</div>
+</div>
+<dl class="tstat-grid">
+
+<div><dt>QEMU PID</dt><dd id="t-pid">--</dd></div>
+<div><dt>GDB PORT</dt><dd id="t-gdb">--</dd></div>
+
+
+<div><dt>FRAME SEQ</dt><dd id="t-seq">--</dd></div>
+<div><dt>FIRMWARE</dt><dd id="t-fw">--</dd></div>
+<div><dt>FW SHA</dt><dd id="t-hash">--</dd></div>
+<div><dt>VERSION</dt><dd id="t-version">--</dd></div>
+</dl>
+<div class="shot-row" hidden="" id="shot-row">
+<a href="#" id="shot-link" rel="noopener" target="_blank">
+<img alt="Last screenshot" id="shot-thumb"/>
+</a>
+<div class="shot-meta">
+<span class="shot-label">LAST SCREENSHOT</span>
+<code id="shot-path">--</code>
+</div>
+</div>
+</div><div class="log-col"><h3 class="subhead">SYSTEM LOG</h3>
+<div class="log-wrap">
+<div aria-live="polite" class="log-box" id="log" role="log"></div>
+<button aria-label="Save log" class="mini-btn log-save" id="btn-save-log" title="Save log" type="button">
+<svg aria-hidden="true" fill="none" height="14" viewBox="0 0 24 24" width="14">
+<path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 17v2.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"></path>
+</svg>
+</button>
+<button aria-label="Scroll log to bottom" class="mini-btn log-bottom" id="btn-log-bottom" title="Scroll to bottom" type="button">
+<svg aria-hidden="true" fill="none" height="14" viewBox="0 0 24 24" width="14">
+<path d="M6 9l6 6 6-6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path>
+</svg>
+</button>
+</div>
+</div></div></section></main>
+<footer class="footer">
+<span>127.0.0.1 · LOCAL ONLY</span>
+<span>QEMU / ARM CORTEX-M4F · 128×160 RGB565</span>
+<span>NO CDN · PYTHON STDLIB</span>
+</footer>
+<div aria-labelledby="dump-title" aria-modal="true" class="dump-modal" id="dump-modal" role="dialog" hidden>
+<div class="dump-card">
+<div class="dump-kicker">FIRST RUN · BRING YOUR OWN DUMP</div>
+<h2 id="dump-title">VENDOR FIRMWARE NOT INCLUDED</h2>
+<p class="dump-copy">This emulator ships without the vendor firmware and mask ROM. Pick the two files dumped from your own player, or drag them onto this window.</p>
+<button class="dump-row" data-dump-kind="flash" type="button">
+<span class="dump-name">dump.bin</span>
+<span class="dump-size">2 MiB SPI NOR flash</span>
+<span class="dump-state" id="dump-flash-state">MISSING</span>
+</button>
+<button class="dump-row" data-dump-kind="rom" type="button">
+<span class="dump-name">rom.bin</span>
+<span class="dump-size">0x5C000 mask ROM</span>
+<span class="dump-state" id="dump-rom-state">MISSING</span>
+</button>
+<div class="dump-drop" id="dump-drop">DRAG &amp; DROP dump.bin / rom.bin HERE</div>
+<p class="dump-hint">dump.bin = 2,097,152 bytes · rom.bin = 376,832 bytes (0x5C000). <code>bank_00400000.bin</code> is not required.</p>
+<p class="dump-hint">Dump with <code>smartlink_flash</code>: <code>read_flash 0 2M dump.bin</code> and <code>read_mem 0 0x5C000 rom.bin</code>.</p>
+<div class="dump-actions">
+<button class="dump-later" id="dump-later" type="button">LATER</button>
+<button class="dump-start" disabled="" id="dump-start" type="button">START EMULATOR</button>
+</div>
+</div>
+</div>
+<div aria-live="polite" class="toast" id="toast" role="status"></div>
+<script src="/static/audio-capture.js?v=4"></script>
+<script src="/static/audio-spectrum.js?v=4"></script>
+<script src="/static/app.js?v=4"></script>
+</body>
+</html>

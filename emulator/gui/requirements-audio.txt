@@ -1,0 +1,9 @@
+# Live audio output for the SL6801 GUI.
+#
+# miniaudio is a single cross-platform library: it uses WASAPI on Windows,
+# CoreAudio on macOS and dlopen()s ALSA/PulseAudio/JACK on Linux, so no
+# development packages are needed to install or run it.
+#
+# Without this package the emulator still runs: firmware PCM is written to
+# run/audio/capture.wav and can be muxed into a recording by the browser.
+miniaudio>=1.61

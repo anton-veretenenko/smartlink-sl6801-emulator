@@ -1,0 +1,423 @@
+/*
+ * SL6801 audio: music/voice codec registers, playback wave RAM and a
+ * host PCM tap.
+ *
+ * Reverse-engineering: docs/audio.md.  Two windows are modelled here:
+ *
+ *   0x40009000 .. 0x400095FF  codec registers (control, clocks, 9-bit
+ *                              volumes, 512-byte internal table)
+ *   0x40033000 .. 0x40033FFF  playback wave RAM, 4 KiB = 1024 stereo
+ *                              frames (16-bit L/R, little endian)
+ *
+ * The stock firmware fills the wave RAM with a test sine during boot and
+ * later streams music through the generic DMA controller (0x40001000),
+ * which is not modelled yet.  Any completed 4 KiB wave buffer is played
+ * out over the chardev at 48 kHz so the GUI can visualise and record it.
+ *
+ * The chardev receives raw S16LE stereo preceded by
+ *   SL6801-AUDIO 1 48000 2 16\n
+ * See emulator/docs/audio-output.md.
+ */
+
+#include "qemu/osdep.h"
+#include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
+#include "chardev/char-fe.h"
+#include "qapi/error.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "hw/sysbus.h"
+#include "exec/memory.h"
+#include "exec/memattrs.h"
+#include "exec/address-spaces.h"
+
+#define TYPE_SL6801_AUDIO "sl6801-audio"
+OBJECT_DECLARE_SIMPLE_TYPE(SL6801AudioState, SL6801_AUDIO)
+
+#define AUDIO_REGS_BASE   0x40009000u
+#define AUDIO_REGS_SIZE   0x600u
+#define AUDIO_WAVE_BASE   0x40033000u
+#define AUDIO_WAVE_SIZE   0x1000u
+
+#define AUDIO_RATE        48000
+#define AUDIO_CHANNELS    2
+#define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * 2)
+#define AUDIO_BLOCK_MS    8
+#define AUDIO_BLOCK_BYTES (AUDIO_RATE * AUDIO_BLOCK_MS / 1000 * AUDIO_FRAME_BYTES)
+
+
+struct SL6801AudioState {
+    DeviceState parent_obj;
+
+    MemoryRegion regs;
+    MemoryRegion wave;
+
+    CharBackend chr;
+    bool chr_open;
+
+    uint32_t reg[AUDIO_REGS_SIZE / 4];
+    uint8_t wave_data[AUDIO_WAVE_SIZE];
+
+    QEMUTimer *timer;
+    uint32_t play_pos;
+    uint32_t play_left;
+
+    bool header_sent;
+    uint32_t fallback_volume;
+};
+
+/* ------------------------------------------------------------------ */
+/* Volume: firmware software gain in guest RAM                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The player does not use a codec volume register: FUN_00d17054 reads the
+ * byte at *(0x0081CB5C) + 0x7AB0 before writing each PCM chunk.  The QOM
+ * property therefore reads/writes that guest byte, which makes the GUI
+ * slider follow the player and lets a GUI change take effect immediately.
+ */
+#define AUDIO_PATH_PTR    0x0081CB5Cu
+#define AUDIO_VOL_OFFSET  0x7AB0u
+
+static bool audio_guest_path(SL6801AudioState *s, uint32_t *path)
+{
+    uint8_t raw[4];
+
+    if (address_space_read(&address_space_memory, AUDIO_PATH_PTR,
+                           MEMTXATTRS_UNSPECIFIED, raw, sizeof(raw)) != MEMTX_OK) {
+        return false;
+    }
+    *path = ldl_le_p(raw);
+    return *path != 0;
+}
+
+static bool audio_read_guest_volume(SL6801AudioState *s, uint8_t *value)
+{
+    uint32_t path;
+
+    if (!audio_guest_path(s, &path)) {
+        return false;
+    }
+    return address_space_read(&address_space_memory,
+                              (hwaddr)path + AUDIO_VOL_OFFSET,
+                              MEMTXATTRS_UNSPECIFIED, value, 1) == MEMTX_OK;
+}
+
+static void audio_write_guest_volume(SL6801AudioState *s, uint8_t value)
+{
+    uint32_t path;
+
+    if (!audio_guest_path(s, &path)) {
+        return;
+    }
+    address_space_write(&address_space_memory,
+                        (hwaddr)path + AUDIO_VOL_OFFSET,
+                        MEMTXATTRS_UNSPECIFIED, &value, 1);
+}
+
+static void sl6801_audio_get_volume(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    SL6801AudioState *s = SL6801_AUDIO(obj);
+    uint8_t guest;
+    uint32_t value;
+
+    if (audio_read_guest_volume(s, &guest)) {
+        value = MIN((uint32_t)guest, 100u);
+        s->fallback_volume = value;
+    } else {
+        value = s->fallback_volume;
+    }
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void sl6801_audio_set_volume(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    SL6801AudioState *s = SL6801_AUDIO(obj);
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    value = MIN(value, 100u);
+    s->fallback_volume = value;
+    audio_write_guest_volume(s, (uint8_t)value);
+}
+
+/* ------------------------------------------------------------------ */
+/* Host PCM tap                                                        */
+/* ------------------------------------------------------------------ */
+
+static void audio_send_header(SL6801AudioState *s)
+{
+    static const char header[] = "SL6801-AUDIO 1 48000 2 16\n";
+
+    if (!s->chr_open || s->header_sent) {
+        return;
+    }
+    qemu_chr_fe_write_all(&s->chr, (const uint8_t *)header,
+                          sizeof(header) - 1);
+    s->header_sent = true;
+}
+
+static void audio_chr_event(void *opaque, QEMUChrEvent event)
+{
+    SL6801AudioState *s = opaque;
+
+    switch (event) {
+    case CHR_EVENT_OPENED:
+        s->chr_open = true;
+        audio_send_header(s);
+        break;
+    case CHR_EVENT_CLOSED:
+        s->chr_open = false;
+        s->header_sent = false;
+        break;
+    default:
+        break;
+    }
+}
+
+static void audio_tick(void *opaque)
+{
+    SL6801AudioState *s = opaque;
+    uint8_t block[AUDIO_BLOCK_BYTES];
+    uint32_t chunk = MIN(s->play_left, (uint32_t)sizeof(block));
+
+    memset(block, 0, sizeof(block));
+    if (chunk) {
+        memcpy(block, s->wave_data + s->play_pos, chunk);
+        s->play_pos += chunk;
+        s->play_left -= chunk;
+    }
+    if (s->chr_open) {
+        qemu_chr_fe_write_all(&s->chr, block, sizeof(block));
+    }
+    if (s->play_left) {
+        timer_mod(s->timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  AUDIO_BLOCK_MS * SCALE_MS);
+    }
+}
+
+static void audio_queue_wave(SL6801AudioState *s)
+{
+    s->play_pos = 0;
+    s->play_left = AUDIO_WAVE_SIZE;
+    timer_mod(s->timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AUDIO_BLOCK_MS * SCALE_MS);
+}
+
+/* ------------------------------------------------------------------ */
+/* Codec registers                                                     */
+/* ------------------------------------------------------------------ */
+
+static uint64_t audio_regs_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SL6801AudioState *s = opaque;
+    uint32_t value;
+
+    if (offset >= AUDIO_REGS_SIZE) {
+        return 0;
+    }
+    value = s->reg[offset >> 2];
+
+    /*
+     * STATUS (+0x114) and DAC_READY (+0x214) have a busy bit that the
+     * firmware sets and then polls until it clears.  Never report busy.
+     */
+    switch (offset & ~3u) {
+    case 0x114:
+    case 0x214:
+        value &= ~2u;
+        break;
+    default:
+        break;
+    }
+    return value;
+}
+
+static void audio_regs_write(void *opaque, hwaddr offset,
+                             uint64_t value, unsigned size)
+{
+    SL6801AudioState *s = opaque;
+
+    if (offset >= AUDIO_REGS_SIZE) {
+        return;
+    }
+    s->reg[offset >> 2] = (uint32_t)value;
+
+    switch (offset & ~3u) {
+    case 0x000: {
+        /*
+         * Codec block enable (bit31).  Nothing to route yet, but keep the
+         * PCM tap header alive for a chardev opened after boot.
+         */
+        if (value & 0x80000000u) {
+            audio_send_header(s);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps audio_regs_ops = {
+    .read = audio_regs_read,
+    .write = audio_regs_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* ------------------------------------------------------------------ */
+/* Playback wave RAM                                                   */
+/* ------------------------------------------------------------------ */
+
+static uint64_t audio_wave_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SL6801AudioState *s = opaque;
+    uint64_t value = 0;
+
+    if (offset >= AUDIO_WAVE_SIZE) {
+        return 0;
+    }
+    switch (size) {
+    case 4:
+        if (offset + 4 <= AUDIO_WAVE_SIZE) {
+            value = ldl_le_p(s->wave_data + offset);
+        }
+        break;
+    case 2:
+        if (offset + 2 <= AUDIO_WAVE_SIZE) {
+            value = lduw_le_p(s->wave_data + offset);
+        }
+        break;
+    default:
+        value = s->wave_data[offset];
+        break;
+    }
+    return value;
+}
+
+static void audio_wave_write(void *opaque, hwaddr offset,
+                             uint64_t value, unsigned size)
+{
+    SL6801AudioState *s = opaque;
+
+    if (offset >= AUDIO_WAVE_SIZE) {
+        return;
+    }
+    switch (size) {
+    case 4:
+        if (offset + 4 <= AUDIO_WAVE_SIZE) {
+            stl_le_p(s->wave_data + offset, value);
+        }
+        break;
+    case 2:
+        if (offset + 2 <= AUDIO_WAVE_SIZE) {
+            stw_le_p(s->wave_data + offset, value);
+        }
+        break;
+    default:
+        s->wave_data[offset] = value;
+        break;
+    }
+
+    /*
+     * The boot self-test fills the whole 4 KiB buffer (four times).  A
+     * completed buffer is the only playback source we can prove today.
+     */
+    if (offset + size >= AUDIO_WAVE_SIZE) {
+        audio_queue_wave(s);
+    }
+}
+
+static const MemoryRegionOps audio_wave_ops = {
+    .read = audio_wave_read,
+    .write = audio_wave_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* ------------------------------------------------------------------ */
+/* QOM                                                                 */
+/* ------------------------------------------------------------------ */
+
+static void sl6801_audio_realize(DeviceState *dev, Error **errp)
+{
+    SL6801AudioState *s = SL6801_AUDIO(dev);
+
+    if (qemu_chr_fe_backend_connected(&s->chr)) {
+        qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, audio_chr_event, NULL, s,
+                                 NULL, true);
+    }
+
+    memory_region_init_io(&s->regs, OBJECT(dev), &audio_regs_ops, s,
+                          "sl6801.audio_regs", AUDIO_REGS_SIZE);
+    memory_region_init_io(&s->wave, OBJECT(dev), &audio_wave_ops, s,
+                          "sl6801.audio_wave", AUDIO_WAVE_SIZE);
+
+    /*
+     * The generic peripheral space is covered by create_unimplemented_device;
+     * priority 4 makes the real windows win.  This is a board-specific
+     * device, so it maps itself instead of relying on sysbus wiring.
+     */
+    memory_region_add_subregion_overlap(get_system_memory(), AUDIO_REGS_BASE,
+                                        &s->regs, 4);
+    memory_region_add_subregion_overlap(get_system_memory(), AUDIO_WAVE_BASE,
+                                        &s->wave, 4);
+
+    s->fallback_volume = 70;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, audio_tick, s);
+}
+
+static void sl6801_audio_unrealize(DeviceState *dev)
+{
+    SL6801AudioState *s = SL6801_AUDIO(dev);
+
+    if (s->timer) {
+        timer_del(s->timer);
+        timer_free(s->timer);
+        s->timer = NULL;
+    }
+    qemu_chr_fe_deinit(&s->chr, false);
+}
+
+static Property sl6801_audio_properties[] = {
+    DEFINE_PROP_CHR("chardev", SL6801AudioState, chr),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static void sl6801_audio_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = sl6801_audio_realize;
+    dc->unrealize = sl6801_audio_unrealize;
+    device_class_set_props(dc, sl6801_audio_properties);
+    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
+
+    object_class_property_add(klass, "audio-volume", "uint32",
+                              sl6801_audio_get_volume,
+                              sl6801_audio_set_volume, NULL, NULL);
+}
+
+static const TypeInfo sl6801_audio_info = {
+    .name = TYPE_SL6801_AUDIO,
+    .parent = TYPE_DEVICE,
+    .instance_size = sizeof(SL6801AudioState),
+    .class_init = sl6801_audio_class_init,
+};
+
+static void sl6801_audio_register_types(void)
+{
+    type_register_static(&sl6801_audio_info);
+}
+
+type_init(sl6801_audio_register_types);

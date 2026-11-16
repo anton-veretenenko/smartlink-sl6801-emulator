@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SL6801 emulator GUI — single entry point.
+#
+#   ./gui                 start backend + QEMU and open the browser
+#   ./gui --app           open a chromeless desktop window (Chrome/Chromium/Edge)
+#   ./gui --no-open       start without opening a browser
+#   ./gui --port 8770     fixed HTTP port
+#   ./gui --fps 24        capture rate (24-30 recommended)
+#   ./gui --no-autostart  start the GUI with QEMU stopped
+#   ./gui --fresh-nv      delete the flash-NV overlay before boot
+#
+# Ctrl-C stops both the backend and its QEMU process.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUI="$ROOT/emulator/gui"
+QEMU_VERSION="${QEMU_VERSION:-8.2.2}"
+QEMU="${QEMU:-$ROOT/emulator/qemu/work/qemu-$QEMU_VERSION/build/qemu-system-arm}"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "[gui] python3 is required" >&2
+    exit 1
+fi
+
+if ! python3 -c "import PIL" >/dev/null 2>&1; then
+    echo "[gui] Pillow is required: python3 -m pip install --user Pillow" >&2
+    exit 1
+fi
+
+if [ ! -x "$QEMU" ]; then
+    echo "[gui] QEMU not found at $QEMU"
+    echo "[gui] building it once via emulator/scripts/build_qemu_m1.sh ..."
+    "$ROOT/emulator/scripts/build_qemu_m1.sh"
+fi
+
+if [ "${SL6801_GUI_NO_BROWSER:-0}" = "1" ]; then
+    exec python3 "$GUI/server.py" --no-open "$@"
+fi
+exec python3 "$GUI/server.py" "$@"

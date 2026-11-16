@@ -1,0 +1,382 @@
+# Smartlink SL6801 — описание машины для эмулятора.
+#
+# status:
+#   proven   — подтверждено кодом/дампом/трассой
+#   inferred — обоснованное предположение
+#   unknown  — адрес известен, назначение нет
+#   stub     — эмулятор отвечает заглушкой
+#   synthetic — синтетическая модель (ROM stub, временная HLE)
+#
+# Этот файл — контракт между Rust-загрузчиком и QEMU-машиной.
+# Он же используется для карты памяти и карты периферии в GUI.
+
+schema: 1
+name: smartlink-sl6801
+description: "Smartlink SL6801 / Jointbees MP3, YP3 2.0.43"
+firmware: "YP3 2.0.43"
+
+cpu:
+  model: cortex-m4
+  endianness: little
+  thumb: true
+  fpu: true
+  fpu_model: fpv4-sp-d16
+  clock_hz: 192000000
+  status: inferred
+  notes: "Точная частота и факт включения FPU не подтверждены."
+
+memory:
+  - name: mask_rom
+    base: 0x00000000
+    size: 0x0005C000
+    kind: rom
+    source: images/rom.bin
+    status: proven
+    sha256: 61058f11fa16db397726b29b6dcc4f0435347b710baf5f21e34649be8774adf6
+    notes: "Реальный mask ROM; overlay с приоритетом над flash-алиасом."
+
+  - name: flash_alias
+    base: 0x00000000
+    size: 0x00200000
+    kind: flash
+    source: dump.bin
+    status: inferred
+    notes: "Загрузчик читает свои параметры по низким адресам; в M1 это алиас XIP."
+
+  - name: synthetic_rom
+    base: 0x10000000
+    size: 0x0005C000
+    kind: rom
+    source: rom_stub.bin
+    status: synthetic
+    notes: "Reset-вектор и HLE ROM API; init-svtor/init-nsvtor указывают сюда."
+
+  - name: sram
+    base: 0x00800000
+    size: 0x00080000
+    kind: ram
+    status: proven
+    notes: "Стек ~0x0086B470; области 0x00870000..0x00876000 зарезервированы стоком."
+
+  - name: xip
+    base: 0x00C00000
+    size: 0x00200000
+    kind: flash
+    source: dump.bin
+    status: proven
+    notes: "XIP-адрес = 0xC00000 + flash offset."
+
+  - name: scs
+    base: 0xE000E000
+    size: 0x00001000
+    kind: io
+    status: proven
+    notes: "NVIC/SCB/SysTick — модель QEMU."
+
+  - name: dwt
+    base: 0xE0001000
+    size: 0x00001000
+    kind: io
+    status: proven
+    notes: "CYCCNT используется NOVA; нужна отдельная модель."
+
+flash:
+  size: 0x00200000
+  jedec_id: [0x85, 0x14]
+  erase_size: 0x1000
+  layout:
+    - name: boot_header
+      offset: 0x000000
+      size: 0x000060
+      status: proven
+    - name: bootloader
+      offset: 0x000060
+      size: 0x00C8EC
+      status: proven
+    - name: partition_table
+      offset: 0x00D000
+      size: 0x000040
+      status: proven
+    - name: FIRM
+      offset: 0x00E000
+      size: 0x1950A0
+      xip_base: 0x00C0E000
+      status: proven
+    - name: TONE
+      offset: 0x1A4000
+      size: 0x002038
+      status: proven
+    - name: PSMP
+      offset: 0x1FC000
+      size: 0x004000
+      status: proven
+
+boot:
+  header_magic: HLKJ
+  header_crc: crc16-ccitt-false
+  loader:
+    base: 0x0081FBC0
+    entry: 0x00820001
+    offset: 0x00000060
+    length: 0x0000C8EC
+  firm:
+    offset: 0x0000E000
+    load_to_ram: 0x00804C00
+    run_from_ram: 0x00804C01
+    load_length: 0x00001000
+    load_crc: crc16-ccitt-false
+  pmu_boot_flag:
+    usb_update: 7
+    sd_update: 6
+    normal: 0
+  profiles:
+    full:
+      start: 0x10000000
+      description: "Synthetic reset stub + real ROM overlay -> загрузчик -> FIRM."
+    m2_bootloader:
+      start: 0x10000000
+      description: "M2 step 1: real ROM APIs + synthetic reset stub; stop at bootloader entry."
+    bootloader:
+      start: 0x00820001
+      description: "Загрузчик уже в RAM, FIRM грузится им."
+    firmware:
+      start: 0x00804C01
+      description: "Сразу FIRM RAM-блок, без загрузчика."
+    elf:
+      start: elf-entry
+      description: "Произвольный ELF для своей прошивки/тестов."
+    update:
+      start: 0x00820001
+      description: "Сценарий SD/USB-обновления."
+
+rom_api:
+  - addr: 0x000002B0
+    name: printf
+    status: proven
+    hle: log
+  - addr: 0x00009D50
+    name: malloc
+    status: proven
+    hle: bump_allocator
+  - addr: 0x00009E3C
+    name: free
+    status: proven
+    hle: noop
+  - addr: 0x00009E88
+    name: heap_free
+    status: proven
+    hle: bump_allocator_free_bytes
+  - addr: 0xFFFFE948
+    name: rom_clock_a
+    status: unknown
+    hle: stub
+  - addr: 0xFFFFF134
+    name: rom_clock_b
+    status: unknown
+    hle: stub
+  - addr: 0xFFFFE2AC
+    name: rom_clock_c
+    status: unknown
+    hle: stub
+  - addr: 0xFFFFE588
+    name: rom_clock_d
+    status: unknown
+    hle: stub
+
+peripherals:
+  - name: RCC
+    base: 0x40000000
+    status: inferred
+    device: sl6801_rcc
+    notes: "Тактирование/сброс; нужны PLL ready bits."
+
+  - name: SDIO
+    base: 0x40004000
+    status: unknown
+    device: sl6801_sdio
+    notes: "Кандидат; альтернатива — 0x50000000."
+
+  - name: AUDIO
+    base: 0x40009000
+    status: proven
+    device: sl6801_audio
+    notes: "KADC/DAC/DMA; MVP — stub, позже PCM."
+
+  - name: I2C
+    base: 0x40080000
+    status: proven
+    device: sl6801_i2c
+    notes: "CST726, ~100 кГц."
+
+  - name: SPI_LCD
+    base: 0x40081000
+    status: inferred
+    device: sl6801_spi
+    notes: "Вероятно, SPI экрана; уточнить по трассе."
+
+  - name: CPLD_GPIO
+    base: 0x40085000
+    status: proven
+    device: sl6801_cpld
+    notes: "Питание панели, подсветка (пин 7), кнопки."
+
+  - name: LCDC
+    base: 0x40095000
+    status: proven
+    device: sl6801_lcdc
+    registers:
+      - name: STATUS
+        offset: 0x14
+        access: rw
+        status: proven
+      - name: CTRL
+        offset: 0x20
+        access: rw
+        status: proven
+      - name: CMD
+        offset: 0x24
+        access: wo
+        status: proven
+      - name: LEN
+        offset: 0x28
+        access: rw
+        status: proven
+      - name: DATA
+        offset: 0x30
+        access: rw
+        status: proven
+      - name: CFG0
+        offset: 0x40
+        access: rw
+        status: unknown
+      - name: CFG1
+        offset: 0x44
+        access: rw
+        status: unknown
+
+  - name: TIMER
+    base: 0x400A0010
+    status: inferred
+    device: sl6801_timer
+
+  - name: DMA
+    base: 0x400CF990
+    status: unknown
+    device: sl6801_dma
+    notes: "Кандидат на DMA/audio."
+
+  - name: BUS2
+    base: 0x50000000
+    status: unknown
+    device: unmapped
+
+  - name: PMU
+    base: null
+    status: unknown
+    device: sl6801_pmu
+    notes: "База не установлена; boot decision читает pmu[0x00] и pmu[0x23]."
+
+  - name: BT
+    base: null
+    status: unknown
+    device: sl6801_bt
+    notes: "Транспорт mailbox/UART не подтверждён."
+
+  - name: FM
+    base: null
+    status: unknown
+    device: sl6801_fm
+
+  - name: USB
+    base: null
+    status: unknown
+    device: sl6801_usb
+
+display:
+  width: 128
+  height: 160
+  format: rgb565
+  controller: gc9106
+  controller_alternative: st7735s
+  status: proven
+  profiles:
+    - name: gc9106
+      init: gc9106
+      madctl: 0xD0
+      colmod: 0x05
+    - name: st7735s
+      init: st7735s
+      madctl: 0xC8
+      colmod: 0x05
+  color_order: unknown
+  backlight:
+    peripheral: CPLD_GPIO
+    pin: 7
+    pwm: true
+
+touch:
+  controller: CST726
+  bus: I2C
+  i2c_addr: null
+  status: proven
+  width: 128
+  height: 160
+  mirror_x: true
+  poll_command: 0
+  poll_length: 9
+  init:
+    - { reg: 0xA8, value: 0 }
+  notes: "Адрес I2C-слейва нужно подтвердить."
+
+input:
+  buttons:
+    - id: power
+      type: pmu
+      status: proven
+    - id: key1
+      type: gpio
+      status: inferred
+    - id: key2
+      type: gpio
+      status: inferred
+    - id: adc1
+      type: adc_ladder
+      status: inferred
+    - id: adc2
+      type: adc_ladder
+      status: inferred
+
+audio:
+  base: 0x40009000
+  dma: 0x400CF990
+  status: proven
+  codecs: [mp3, wav, aac, wma, flac, ape, ogg]
+  host_output: false
+  notes: "MVP — тишина/приём DMA; 1.0 — PCM на хост."
+
+stubs:
+  policy: log_and_continue
+  unmapped_read: 0
+  unmapped_write: log
+  strict: false
+  watchdog: log_only
+  scenario:
+    poll_limit: 1000
+    answer_ready_after: 8
+
+ui_link:
+  transport: tcp
+  host: 127.0.0.1
+  protocol: 0
+  framebuffer: rgb565
+  max_fps: 60
+  dirty_rects: true
+
+symbols:
+  stock: "symbols/yp3-2.0.43.json"
+  ghidra_csv:
+    - "../renames_xip_firm.csv"
+    - "../renames_xip_data.csv"
+    - "../renames_xip_pages.csv"
+    - "../renames_xip_touch.csv"
+    - "../renames_xip_speed.csv"

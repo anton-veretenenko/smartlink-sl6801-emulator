@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "SL6801 Reference (placeholder)",
+  "author": "smartlink",
+  "canvas": { "width": 480, "height": 800 },
+  "background": "#0b0d10",
+  "screen": {
+    "x": 176,
+    "y": 240,
+    "width": 128,
+    "height": 160,
+    "scale": 2,
+    "rotation": 0,
+    "fit": "contain",
+    "effects": ["lcd-grid", "backlight-glow"]
+  },
+  "layers": [
+    { "id": "body", "type": "rect", "rect": [96, 120, 288, 560], "radius": 28, "fill": "#1b1f27", "stroke": "#2a3140", "z": 0 },
+    { "id": "screen-bezel", "type": "rect", "rect": [160, 224, 160, 192], "radius": 6, "fill": "#050607", "z": 5 },
+    { "id": "screen", "type": "screen", "z": 10 },
+    { "id": "brand", "type": "text", "text": "SMARTLINK", "x": 240, "y": 170, "align": "center", "fill": "#5d6675", "size": 14, "z": 15 }
+  ],
+  "controls": [
+    {
+      "id": "power",
+      "type": "button",
+      "rect": [300, 60, 56, 28],
+      "action": { "type": "power" },
+      "label": "Power"
+    },
+    {
+      "id": "prev",
+      "type": "button",
+      "rect": [120, 700, 64, 36],
+      "action": { "type": "key", "code": "prev" },
+      "label": "Prev"
+    },
+    {
+      "id": "next",
+      "type": "button",
+      "rect": [296, 700, 64, 36],
+      "action": { "type": "key", "code": "next" },
+      "label": "Next"
+    },
+    {
+      "id": "touch",
+      "type": "touch",
+      "rect": [176, 240, 256, 320],
+      "action": { "type": "touch" }
+    }
+  ]
+}

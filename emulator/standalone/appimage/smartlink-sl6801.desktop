@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SL6801 Station
+GenericName=Hardware Emulator
+Comment=Smartlink SL6801 retro-futuristic emulator console (embedded Chromium UI)
+Exec=smartlink-sl6801
+Icon=smartlink-sl6801
+Terminal=false
+Categories=Development;Emulator;Electronics;
+Keywords=SL6801;Smartlink;emulator;QEMU;reverse;engineering;
+StartupNotify=true
+StartupWMClass=smartlink-sl6801

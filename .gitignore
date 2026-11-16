@@ -1,0 +1,40 @@
+# Vendor firmware, ROM dumps and extracted assets are never committed
+*.bin
+*.up
+*.gpr
+*.rep
+dump*.bin
+rom*.bin
+bank_*.bin
+smartlink_flash/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# QEMU build trees (sources are built from the in-repo patch)
+emulator/qemu/work/
+emulator/qemu/portable/
+
+# Raspberry Pi Pico / firmware stub build output
+emulator/firmware/build/
+
+# GUI runtime: SD image, NV overlay, screenshots, recordings
+emulator/gui/run/
+emulator/screenshots/
+
+# Standalone bundle: PyInstaller, Electron cache, AppImage staging
+emulator/standalone/build/
+emulator/standalone/dist/
+emulator/standalone/.cache/
+emulator/standalone/electron/node_modules/
+emulator/standalone/appimage/build/
+emulator/standalone/appimage/*.AppImage
+
+# Large/generated media staging
+assets/gifs/*.webm
+assets/gifs/*.mkv
+assets/screenshots/raw/
+
+# Logs
+*.log

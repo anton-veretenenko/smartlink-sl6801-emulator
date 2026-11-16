@@ -1,0 +1,135 @@
+# QEMU machine `smartlink-sl6801`
+
+M1 uses a small QEMU system-mode machine, built against **QEMU 8.2.2**.
+
+The published branch lives in the fork
+[`anton-veretenenko/qemu`](https://github.com/anton-veretenenko/qemu),
+branch `sl6801-machine` (based on tag `v8.2.2`).  The local
+`0001-smartlink-sl6801.patch` is generated from a pristine tree with
+`scripts/regen_qemu_patch.sh` and applies to that tag.
+The machine is a board skeleton: CPU, SRAM, flash/XIP alias, synthetic ROM,
+generic MMIO logging and a few ROM HLE entry points.  LCD, touch and the
+other devices come in later milestones.
+
+## What the machine provides
+
+| Region | Address | Notes |
+|---|---|---|
+| flash alias | `0x00000000` | bootloader reads its own parameter blocks here |
+| SRAM | `0x00800000` | 512 KiB |
+| XIP flash | `0x00C00000` | 2 MiB |
+| synthetic ROM | `0x10000000` | reset vector + ROM HLE |
+| peripherals | `0x30000000..0x5FFFFFFF` | logged, reads return 0 |
+| ROM alias | `0xFF000000..0xFFFFFFFF` | `bx lr` stubs |
+
+Properties:
+
+```
+# M2: real mask ROM + synthetic reset stub
+-machine smartlink-sl6801,rom=images/rom.bin,rom-stub=rom_stub.bin,flash=dump.bin
+
+# M1 fallback: patched bootloader + trampolines
+-machine smartlink-sl6801,rom-stub=rom_stub.bin,flash=dump_patched.bin,trampolines=trampolines.bin
+```
+
+- `rom` — реальный mask ROM, загружается в `0x0..0x5C000` с приоритетом
+  над flash-алиасом; CPU может сброситься с настоящей таблицы векторов.
+- `rom-stub` — synthetic reset stub, загружается в `0x10000000`; при его
+  наличии CPU сбрасывается через него.
+- `flash` — SPI NOR, загружается в XIP `0x00C00000`; низкий алиас
+  остаётся видимым выше ROM.
+- `trampolines` — только для M1 fallback, `0x0086C000`.
+
+`build_qemu_m1.sh` собирает машину для M1 и M2; имя историческое.
+
+## Build
+
+Dependencies: `gcc`, `make`, `ninja`, `meson`, `libglib2.0-dev`, `libfdt-dev`.
+Python tools: `pip install --user -r emulator/requirements.txt` (Capstone,
+Keystone, PyYAML).
+The script `../scripts/build_qemu_m1.sh` downloads and builds QEMU under
+`emulator/qemu/work/` (ignored by git).
+
+Manual build:
+
+```bash
+cd emulator/qemu
+mkdir -p work && cd work
+curl -LO https://download.qemu.org/qemu-8.2.2.tar.xz
+tar xf qemu-8.2.2.tar.xz
+cd qemu-8.2.2
+patch -p1 < ../../0001-smartlink-sl6801.patch
+PATH="$HOME/.local/bin:$PATH" ./configure \
+  --target-list=arm-softmmu \
+  --enable-fdt=system \
+  --disable-gtk --disable-sdl --disable-vnc --disable-spice \
+  --disable-opengl --disable-curses --disable-docs --disable-tools \
+  --disable-guest-agent --disable-capstone --disable-pixman \
+  --disable-slirp --disable-libusb --disable-usb-redir --disable-werror
+PATH="$HOME/.local/bin:$PATH" ninja -C build qemu-system-arm
+```
+
+If `libfdt-dev` is missing, omit `--enable-fdt=system`; Meson will fetch the
+internal `dtc` subproject.
+
+## Run
+
+M2 (real mask ROM + synthetic reset stub):
+
+```bash
+./build/qemu-system-arm \
+  -M smartlink-sl6801,rom=../../images/rom.bin,rom-stub=../../firmware/build/rom_stub.bin,flash=/path/to/dump.bin \
+  -display none -serial none -S -gdb tcp:127.0.0.1:12345
+```
+
+M1 fallback (patched bootloader + trampolines):
+
+```bash
+./build/qemu-system-arm \
+  -M smartlink-sl6801,rom-stub=../../firmware/build/rom_stub.bin,flash=/tmp/dump_patched.bin,trampolines=/tmp/trampolines.bin \
+  -display none -serial none -S -gdb tcp:127.0.0.1:12345
+```
+
+Then connect an ARM-capable GDB:
+
+```gdb
+target remote :12345
+monitor system_reset
+hbreak *0x00820000
+continue
+```
+
+The M1/M2 runners (`../scripts/run_m1.sh`, `../scripts/run_m2.sh`) do this
+automatically.
+
+## Limitations
+
+- The real mask ROM is available (`images/rom.bin`) and is overlaid at
+  `0x0..0x5C000`.  CPU reset from the real vector table still needs proper
+  RCC/GPIO/SPI/LCDC/flash models; the M2 runner uses the synthetic reset stub
+  for the `bootloader` profile.
+- M1 fallback still uses synthetic ROM stubs and SRAM trampolines.
+- Devices are still scaffolding, not full models; see `../M2-RESULTS.md`.
+- The ST7735S panel model (`0x40095000`) replays the DCS stream
+  (CASET/RASET/RAMWR) into the 128x160 RGB565 window at `0x50000000` and
+  the display surface.  The stock UI currently only clears the panel to
+  black; the FIRM LVGL images are not blitted yet.  The panel's DMA read
+  path (`0x8155xx`) is not modelled.
+- The FIRM side is not patched; reaching `main_init` works with the M1 path.
+
+## Patch contents
+
+`0001-smartlink-sl6801.patch` adds:
+
+- `hw/arm/smartlink_sl6801.c` — the machine;
+- a `CONFIG_SMARTLINK_SL6801` entry in `hw/arm/Kconfig`;
+- a build rule in `hw/arm/meson.build`;
+- `CONFIG_SMARTLINK_SL6801=y` in `configs/devices/arm-softmmu/default.mak`.
+
+Regenerate it after editing `smartlink_sl6801.c`:
+
+```bash
+TREE=emulator/qemu/work/qemu-8.2.2 \
+CLEAN=emulator/qemu/work/qemu-8.2.2-clean \
+  emulator/scripts/regen_qemu_patch.sh
+```
