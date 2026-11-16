@@ -38,8 +38,18 @@ appimagetool once and keep them in git-ignored directories.
 | Electron runtime | 45.2.3 | GitHub `electron/electron` releases | `emulator/standalone/.cache/` | `tools/electron-runtime/` |
 | appimagetool | continuous | GitHub `AppImage/appimagetool` | `emulator/standalone/.cache/` | `tools/appimagetool/` |
 
-The QEMU patch lives in `emulator/qemu`; QEMU is rebuilt from the tarball on
-every Docker build. Native builds also need `gcc`, `make`, `meson` and
+QEMU is built from the upstream `8.2.2` tarball plus the patch in
+`emulator/qemu` (the patch is what the published fork branch contains). To
+build from the fork instead:
+
+```bash
+QEMU_GIT=https://github.com/anton-veretenenko/qemu QEMU_REF=sl6801-machine \
+    ./emulator/scripts/build_qemu_m1.sh
+```
+
+That mode clones the branch and skips the patch; it needs the QEMU
+submodules, so it downloads more than the tarball. QEMU is rebuilt from the
+tarball on every Docker build. Native builds also need `gcc`, `make`, `meson` and
 `ninja` (the script installs `meson`/`ninja` into `~/.local` when missing)
 and about 1.5 GB of disk in `emulator/qemu/work/`.
 
