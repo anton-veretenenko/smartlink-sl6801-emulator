@@ -158,6 +158,24 @@ KADC_KEY_HOLD_S = 0.12       # one 20 ms scan + UI event, no key repeat
 KADC_VOLUME_KEYS = {"vol_up": KADC_VOL_UP, "vol_down": KADC_VOL_DOWN}
 KADC_NAV_KEYS = {"left": KADC_PREV, "right": KADC_NEXT, "ok": KADC_NEXT}
 
+# Keys-only stock build (GC9106 panel, no touchscreen).  Its ADC ladder has
+# only two navigation windows and a separate back window; SELECT is the
+# short POWER press and UP/DOWN move through the list:
+#   raw 0x0000..0x03FF -> forward (UP), 0x0400..0x06FF -> backward (DOWN),
+#   0x0700..0x0EFF -> BACK (the same window also carries mode/record).
+KADC_KEY_ONLY_FWD = 0x0020
+KADC_KEY_ONLY_BACK = 0x0504
+KADC_KEY_ONLY_EXIT = 0x0700
+KADC_KEY_ONLY_KEYS = {
+    "up": KADC_KEY_ONLY_FWD,
+    "right": KADC_KEY_ONLY_FWD,
+    "down": KADC_KEY_ONLY_BACK,
+    "left": KADC_KEY_ONLY_BACK,
+    "back": KADC_KEY_ONLY_EXIT,
+    "menu": KADC_KEY_ONLY_EXIT,
+}
+KEY_ONLY_SELECT_HOLD_S = 0.12
+
 # Firmware volume (docs/audio.md §9.1).  The manager is the source of truth
 # for the keys; the player object byte is what the DSP actually scales.
 FW_VOLUME_MANAGER = 0x0081BBA8
@@ -915,6 +933,23 @@ class Emulator:
                 last = exc
                 time.sleep(0.05)
         raise RuntimeError(f"GDB port {self.gdb_port} is not listening: {last}")
+
+    def _is_key_only_firmware(self) -> bool:
+        """True for the stock keys-only build (GC9106, no touchscreen).
+
+        Its FIRM partition is 0x194DE8 bytes (CRC 0x6202); the touch build is
+        0x1950A0 (CRC 0x7636).  The flag selects the KADC key map and makes
+        SELECT a short POWER press.
+        """
+        try:
+            with open(self.flash_path, "rb") as fh:
+                head = fh.read(0x200000)
+        except OSError:
+            return False
+        if len(head) < 0x1FC000 or head[0xD010:0xD014] != b"FIRM":
+            return False
+        size = int.from_bytes(head[0xD018:0xD01C], "little")
+        return size == 0x194DE8
 
     def _is_custom_firmware(self) -> bool:
         """True when the flash image is our own build, not the stock dump.
@@ -1885,6 +1920,31 @@ class Emulator:
                     self._schedule_wake_restore(2.0)
                 else:
                     self._schedule_wake_restore(0.2)
+            elif self._is_key_only_firmware() and key == "ok":
+                # Keys-only SELECT is a short POWER press.
+                if action in ("down", "press"):
+                    self._qom_set("power-button", "press")
+                    threading.Timer(
+                        KEY_ONLY_SELECT_HOLD_S,
+                        self._power_release,
+                    ).start()
+                else:
+                    self._power_release()
+                injected = True
+            elif self._is_key_only_firmware() and key in KADC_KEY_ONLY_KEYS:
+                idle = self._kadc_idle()
+                raw = (
+                    KADC_KEY_ONLY_KEYS[key]
+                    if action in ("down", "press")
+                    else idle
+                )
+                self._qom_set("kadc-raw-ch1", raw)
+                injected = True
+                if action == "press":
+                    threading.Timer(
+                        KADC_KEY_HOLD_S,
+                        lambda k=key, i=idle: self._key_release(k, i),
+                    ).start()
             elif key in KADC_NAV_KEYS:
                 # LEFT -> keycode 0x42 (PREV), RIGHT/OK -> 0x43 (NEXT).
                 # Release to the card-detect level when the SD card is in,

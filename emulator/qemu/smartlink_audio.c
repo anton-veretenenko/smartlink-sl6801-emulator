@@ -45,6 +45,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SL6801AudioState, SL6801_AUDIO)
 #define AUDIO_BLOCK_MS    8
 #define AUDIO_BLOCK_BYTES (AUDIO_RATE * AUDIO_BLOCK_MS / 1000 * AUDIO_FRAME_BYTES)
 
+/* The codec runs at 48 kHz stereo S16 (the stock firmware resamples every
+ * source to it), so 192000 bytes pass through the DMA per second.  The
+ * earlier 176500 figure (44.1 kHz) made every 4 KiB block underrun by ~8 %
+ * and inserted a silence gap at each block boundary. */
+#define AUDIO_DMA_BYTES_PER_SEC 192000u
+
 
 struct SL6801AudioState {
     DeviceState parent_obj;
@@ -193,13 +199,22 @@ static void audio_tick(void *opaque)
         s->play_pos += chunk;
         s->play_left -= chunk;
     }
-    if (s->chr_open) {
-        qemu_chr_fe_write_all(&s->chr, block, sizeof(block));
+    /* Send exactly the available bytes: padding the last chunk of a 4 KiB
+     * block with zeros added 12 % silence and a phase jump per block. */
+    if (s->chr_open && chunk) {
+        qemu_chr_fe_write_all(&s->chr, block, chunk);
     }
     if (s->play_left) {
+        /* Pace by the bytes just sent: a fixed 8 ms tick cannot represent a
+         * 4 KiB block (21.3 ms at 192000 B/s), so the next block used to
+         * arrive while the old one was still playing and the tail was
+         * dropped - audible as clicks and a pitch shift. */
+        uint64_t ns = (uint64_t)chunk * 1000000000ULL / AUDIO_DMA_BYTES_PER_SEC;
+        if (ns < 100000ULL) {
+            ns = 100000ULL;
+        }
         timer_mod(s->timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  AUDIO_BLOCK_MS * SCALE_MS);
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)ns);
     }
 }
 
@@ -207,8 +222,9 @@ static void audio_queue_wave(SL6801AudioState *s)
 {
     s->play_pos = 0;
     s->play_left = AUDIO_WAVE_SIZE;
+    /* Start on the next tick instead of waiting a whole 8 ms block. */
     timer_mod(s->timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AUDIO_BLOCK_MS * SCALE_MS);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000ULL);
 }
 
 /* ------------------------------------------------------------------ */

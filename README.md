@@ -11,10 +11,14 @@ SL6801 MP3 players.**
 > The emulator does not ship the vendor firmware or mask ROM. You must dump
 > them from your own player. See [Dumps you need](#dumps-you-need).
 
-> **Demo:** launcher → folder → `01_01.mp3` → volume, with the firmware
-> PCM spectrum in the telemetry panel:
->
-> ![Demo](assets/gifs/demo.gif)
+**Demos:** the same emulator running two stock builds — a touch player and a
+keys-only player (GC9106 panel, 5-button keypad). The touch clip shows the
+firmware PCM spectrum in the telemetry panel; the keys-only clip shows the
+menu driven by the physical buttons with a track playing.
+
+| Touch build: launcher → folder → `01_01.mp3` → volume | Keys-only build: home → Music → All songs → playback |
+|---|---|
+| ![Demo](assets/gifs/demo.gif) | ![Keys-only demo](assets/gifs/keys-only.gif) |
 
 ![Emulator GUI with SD card and system log](assets/screenshots/emulator-full.png)
 
@@ -22,9 +26,10 @@ SL6801 MP3 players.**
 
 This project is about a family of inexpensive Chinese MP3 players sold as
 **Jointbees**, **SMTLINK** or **YP3** (云P3). They use a Smartlink **SL6801**
-SoC with a 128×160 colour screen, a touch panel, a microSD slot, an internal
-audio codec and built-in Bluetooth. The stock firmware shows a version like
-`YP3 2.0.43`.
+SoC with a 128×160 colour screen, a microSD slot, an internal audio codec and
+built-in Bluetooth. Two stock builds exist: a **touch** player
+(CST726/CST816D panel) and a **keys-only** player (GC9106 panel, 5-button
+keypad). The stock firmware shows a version like `YP3 2.0.43`.
 
 There is no public datasheet, SDK or register reference for the chip. This
 repository contains the **emulator** that makes the stock firmware
@@ -42,10 +47,10 @@ developed separately and is not published here.
 | SRAM | `0x00800000` window, 512 KiB class |
 | Flash | 2 MiB SPI NOR (Puya P25Q16 class), XIP at `0x00C00000` |
 | Display | 128×160 RGB565, SPI/DBI + DMA, GC9106/ST7735S-class controller |
-| Touch | CST726 / CST816D, I²C |
+| Touch | CST726 / CST816D, I²C (touch build); none on the keys-only build |
 | Storage | microSD over SDIO, FAT32/exFAT |
 | Audio | Internal KADC/DAC, DMA, external amplifier |
-| Keys | 5 physical: ADC ladder (PREV / NEXT / VOL+ / VOL−) + PMU power |
+| Keys | 5-button ADC ladder (`M` VOL+ / `Vol` VOL− / `Back`, `Forward` UP / `Backward` DOWN) + PMU power (`Select`, long press = screen off) |
 | Bluetooth | On-die radio, vendor Classic+LE host stack |
 | USB | `301A:2801` card reader, `301A:2800` ROM bootloader |
 

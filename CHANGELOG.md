@@ -3,6 +3,88 @@
 All notable changes to the SL6801 emulator. Versions before `0.66.0` were
 internal development builds.
 
+## 0.69.0 — 2026-12-04
+
+Keys-only stock firmware: the Input Console now drives its menu with the
+real button ladder.
+
+### Added
+
+- `runner.py` recognises the keys-only dump (FIRM size `0x194DE8`) and maps
+  UP/RIGHT to KADC `0x0020`, DOWN/LEFT to `0x0504`, BACK/MENU to `0x0700`.
+- OK is a short POWER press on this build (SELECT), matching the physical
+  Power/Select button.
+- DSP write stubs at RAM `0x815008`/`0x8150DC` for the keys-only build. The
+  decoder no longer waits 10000 times per block: opening a track now streams
+  PCM (~160 KB/s) and the player time advances.
+- Keys-only demo GIF next to the touch demo in the public README
+  (`assets/gifs/keys-only.gif`): home → Music → All songs → playback.
+
+### Fixed
+
+- SELECT opens the highlighted menu row and the player; BACK returns to the
+  previous page on the keys-only stock firmware.
+- Keys-only audio playback works: `Testtone.wav` from the SD card produces a
+  growing PCM stream; SELECT toggles pause/resume.
+
+## 0.68.0 — 2026-12-04
+
+The keys-only SL6801 stock firmware (no touchscreen, GC9106 panel, 5-button
+keypad) now boots to its home screen.
+
+### Added
+
+- Firmware profiles selected by a 32-bit FNV-1a hash of the XIP code block
+  at `0xC0F000`: the touch build (CST726 + ST7735S) and the keys-only build
+  (GC9106, ADC key ladder). Unknown images get no patches.
+- Keys-only runtime patches: local ViewTask creation, queue wake-up for the
+  remote-notify byte at `+0x29`, shared RTOS mailbox helpers, and a one-shot
+  HLE that initialises the view and creates page 1.
+- LCD channel-1 DMA status (`0x40001064`) and IRQ modelling, so the firmware
+  flushes every 40-line band instead of only the status bar; the keys-only
+  build splits a band into 0x1000/0x800-byte chunks, which are fed to the
+  panel cursor as bytes (the touch build keeps the whole-window path).
+
+### Fixed
+
+- The keys-only ViewTask no longer trips the watchdog
+  (`task 1 (ViewTask)is dead`).
+- GC9106 panel init completes: the channel-1 status read reports idle/done.
+
+## 0.67.0 — 2026-12-04
+
+Input Console VOL+/VOL− now controls the real firmware volume, and the
+Hardware Bay slider follows the same firmware source of truth.
+
+### Added
+
+- VOL+/VOL− key injection through the real KADC key ladder: raw `0x0200`
+  and `0x0300` produce keycodes `0x20`/`0x36`, show the firmware OSD on the
+  right side of the LCD, and change the firmware manager by ±5.
+- `runner.py` reads the live player byte at `*(0x81CB5C)+0x7AB0`, or the
+  manager at `0x81BBA8+0x2C` when no player is open, so VOL keys and OSD
+  move the Hardware Bay slider on the home screen too.
+
+### Fixed
+
+- The Hardware Bay volume slider now reconciles the firmware manager with
+  real VOL key pulses instead of only writing QOM `audio-volume`, so the
+  value no longer jumps back after the next physical volume key.
+- Volume keys release to the SD card-detect level (`0x0F00`) when a card is
+  attached, instead of accidentally unmounting it with `0x0FFF`.
+
+## 0.66.1 — 2026-11-17
+
+Fixed the PCM tap so streamed audio sounds like the real codec instead of
+clicks and a shifted pitch.
+
+- `smartlink_audio.c`: the 8 ms tick no longer pads the last chunk of a
+  4 KiB wave block with zeros (the padding added 12 % silence and a phase
+  jump per block).
+- `smartlink_sl6801.c`: DMA completion for the codec port is paced at
+  192000 B/s (48 kHz stereo S16, the rate the codec runs at) instead of
+  176400 B/s (44.1 kHz), which made every block underrun by ~8 %.
+
 ## 0.66.0 — 2026-11-16
 
 First public release. The emulator ships **without** vendor images: you bring

@@ -215,6 +215,8 @@ struct SL6801MachineState {
     MemoryRegion ctx2_regs1;
     MemoryRegion io_ctx2;
     uint32_t ctx2_ready;
+    QEMUTimer *cpu1_release_timer;
+    bool cpu1_released;
     MemoryRegion sram;
     MemoryRegion xip;
     MemoryRegion xip_alias;
@@ -302,6 +304,7 @@ struct SL6801MachineState {
     uint32_t lcddma_mem;
     uint32_t lcddma_dev;
     uint32_t lcddma_len;
+    uint32_t lcddma_status;
 
     /*
      * Generic DMA controller (0x40001000, 8 channels).  Channel 1 is the
@@ -1896,6 +1899,8 @@ static void sl6801_lcd2_put_pixel(SL6801MachineState *s, uint16_t v)
  * Without this the LVGL frame never reaches the panel: the byte path is
  * only used by st7735s_lcd_init's screen clear.
  */
+static int sl6801_fw_profile = -1;
+
 static void sl6801_lcddma_start(SL6801MachineState *s)
 {
     uint32_t len = s->lcddma_len & 0x3ffff;
@@ -1905,19 +1910,35 @@ static void sl6801_lcddma_start(SL6801MachineState *s)
     if (s->lcddma_dev != 0x40095030) {
         return;
     }
+    if (s->trace_mmio) {
+        fprintf(stderr,
+                "sl6801: lcddma start mem=%08x len=%x win=%dx%d\n",
+                s->lcddma_mem, s->lcddma_len,
+                s->dcs_x1 - s->dcs_x0 + 1, s->dcs_y1 - s->dcs_y0 + 1);
+    }
 
     /*
-     * The controller moves at most 0x1000 bytes per start and continues
-     * the remaining blocks from its completion IRQ.  The draw buffer for
-     * the whole band is contiguous at lcddma_mem, so just take the full
-     * CASET/RASET window in one go (the guest still sees one block done).
+     * Touch build: the controller moves at most 0x1000 bytes per start and
+     * continues the remaining blocks from its completion IRQ.  Its driver
+     * sends a full band per start, so take the whole CASET/RASET window.
+     *
+     * Keys-only build: the driver splits a band into 0x1000/0x800-byte
+     * chunks; `len` is a byte count and the pixel cursor (dcs_cx/cy)
+     * carries across starts inside the window.
      */
     {
         uint32_t w = (uint32_t)s->dcs_x1 - s->dcs_x0 + 1;
         uint32_t h = (uint32_t)s->dcs_y1 - s->dcs_y0 + 1;
 
-        if (w && h && w <= 128 && h <= 160) {
-            len = w * h;
+        if (sl6801_fw_profile == 1) {
+            if (len == 0 && w && h && w <= 128 && h <= 160) {
+                len = w * h * 2;
+            }
+            len /= 2;               /* bytes -> RGB565 pixels */
+        } else {
+            if (w && h && w <= 128 && h <= 160) {
+                len = w * h;
+            }
         }
     }
 
@@ -1925,7 +1946,6 @@ static void sl6801_lcddma_start(SL6801MachineState *s)
         return;
     }
 
-    /* len is the number of RGB565 pixels; the buffer is contiguous. */
     for (i = 0; i < len; i++) {
         uint16_t px = 0;
 
@@ -1943,6 +1963,10 @@ static void sl6801_lcddma_start(SL6801MachineState *s)
         uint8_t zero = 0;
 
         cpu_physical_memory_write(SL6801_LCD_DRV_BUSY, &zero, sizeof(zero));
+    }
+    if (sl6801_fw_profile == 1 && s->dma_irq[1]) {
+        s->lcddma_status = 0x2;
+        qemu_irq_raise(s->dma_irq[1]);
     }
 }
 
@@ -2077,13 +2101,15 @@ static void sl6801_dma_kick(SL6801MachineState *s, int ch, bool stream_form)
     }
 
     /*
-     * 44.1 kHz stereo S16: 176400 bytes per second.  The codec refill
-     * callback runs on every completed block, and its state machine
-     * first emits a number of 16-byte codec config writes to
-     * 0x4000910C.  Those are real control traffic, not a storm: the
-     * earlier 100 ms-per-small-transfer rule made them add up to ~20 s
-     * and throttled playback to ~160 B/s.  A config delay can still be
-     * forced with SL6801_DMA_CFG_DELAY_US (microseconds) for A/B tests.
+     * 48 kHz stereo S16: 192000 bytes per second (the codec runs at 48 kHz
+     * and the firmware resamples everything to it; the old 44.1 kHz figure
+     * made every block underrun and click).  The codec refill callback runs
+     * on every completed block, and its state machine first emits a number
+     * of 16-byte codec config writes to 0x4000910C.  Those are real control
+     * traffic, not a storm: the earlier 100 ms-per-small-transfer rule made
+     * them add up to ~20 s and throttled playback to ~160 B/s.  A config
+     * delay can still be forced with SL6801_DMA_CFG_DELAY_US (microseconds)
+     * for A/B tests.
      */
     if (len < 64 && dst == 0x4000910c) {
         static int cfg_us = -1;
@@ -2096,7 +2122,7 @@ static void sl6801_dma_kick(SL6801MachineState *s, int ch, bool stream_form)
         }
         ns = (uint64_t)cfg_us * 1000ULL;
     } else {
-        ns = (uint64_t)len * 1000000000ULL / 176400ULL;
+        ns = (uint64_t)len * 1000000000ULL / 192000ULL;
         if (ns < 50000ULL) {
             ns = 50000ULL;
         }
@@ -2115,6 +2141,25 @@ static uint64_t sl6801_lcddma_read(void *opaque, hwaddr offset, unsigned size)
     unsigned ch = (offset >> 6) & 7;
     uint64_t v = 0;
 
+    /*
+     * The key-only stock build drives the panel through channel 1 of this
+     * DMA block (0x40001040) and polls +0x14 for "idle + done":
+     * bits 29/30 are busy, bit 31 is done.  Report a finished transfer,
+     * like the 0x40095000 DCS model does, otherwise gc9106_lcd_init()
+     * spins before ViewTask reaches its main loop.
+     */
+    if (ch == 1 && (offset & 0x3f) == 0x14) {
+        v = 0x80000000;
+        sl6801_dma_debug(offset, v, size, false);
+        sl6801_trace_mmio(s, "lcddma", offset, v, size, false);
+        return v;
+    }
+    if (ch == 1 && (offset & 0x3f) == 0x24 && s->lcddma_status) {
+        v = s->lcddma_status;
+        sl6801_dma_debug(offset, v, size, false);
+        sl6801_trace_mmio(s, "lcddma", offset, v, size, false);
+        return v;
+    }
     if (ch != 1 && (offset & 0x3f) == 0x24) {
         v = s->dma_reg[ch][9];
     } else if (ch != 1) {
@@ -2169,6 +2214,32 @@ static void sl6801_lcddma_write(void *opaque, hwaddr offset, uint64_t value,
         if (value & 0x40000000) {
             sl6801_lcddma_start(s);
             s->lcddma_ctrl = 0;
+        }
+        break;
+    /*
+     * The GC9106 driver in the key-only build pushes DCS traffic through
+     * the channel-1 register window (0x40001040 + 0x24/0x28/0x30) instead
+     * of the 0x40095000 block.  Reuse the same DCS decoder so the panel
+     * framebuffer at 0x50000000 gets the pixels.
+     */
+    case 0x64:                      /* +0x24: command byte / DMA status */
+        if ((value & 0x2) && s->lcddma_status) {
+            s->lcddma_status = 0;
+            if (s->dma_irq[1]) {
+                qemu_irq_lower(s->dma_irq[1]);
+            }
+            break;
+        }
+        sl6801_lcd2_set_command(s, value & 0xff);
+        break;
+    case 0x70:                      /* +0x30: value latch */
+        s->dcs_value = value & 0xffff;
+        break;
+    case 0x68:                      /* +0x28: data kind */
+        if ((value & 0xff) == 0) {
+            sl6801_lcd2_param(s, s->dcs_value & 0xff);
+        } else if ((value & 0xff) == 1 && s->dcs_ramwr) {
+            sl6801_lcd2_put_pixel(s, s->dcs_value & 0xffff);
         }
         break;
     default:
@@ -2432,6 +2503,37 @@ static const MemoryRegionOps sl6801_ctx2_ops = {
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
+
+/*
+ * CPU1 research release.
+ *
+ * The single-core profile parks CPU1 in WFI at 0x20000300 and never
+ * releases it.  A port that installs its own context-2 entry point writes
+ * the vector at 0x30000600 (the same value the real ROM reset path loads).
+ * Model the missing hardware release: when that vector differs from the
+ * stock 0xCF8A61, wake CPU1 and jump to it.  Stock firmware never changes
+ * the value, so its behaviour and host CPU usage are unchanged.
+ */
+static void sl6801_cpu1_release_tick(void *opaque)
+{
+    SL6801MachineState *s = opaque;
+    uint8_t *p = memory_region_get_ram_ptr(&s->ctx2_regs);
+    uint32_t vector = p ? ldl_le_p(p) : 0;
+
+    if (!s->cpu1_released && vector != 0 && vector != 0x00CF8A61u) {
+        CPUState *cs = CPU(s->armv7m2.cpu);
+
+        cs->halted = 0;
+        cpu_set_pc(cs, vector);
+        qemu_cpu_kick(cs);
+        s->cpu1_released = true;
+        fprintf(stderr, "sl6801: CPU1 released at 0x%08x\n",
+                (unsigned)vector);
+    }
+
+    timer_mod(s->cpu1_release_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+}
 
 static void sl6801_core_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
@@ -2812,17 +2914,30 @@ static void sl6801_pmu_defaults(SL6801MachineState *s)
  * change handler performs the writes and resumes through a bottom half.
  * -------------------------------------------------------------------------- */
 
-#define SL6801_VIEWTASK_BP_PC       0x00CFB2D0u
 #define SL6801_VIEWTASK_TYPE_OFF    0x00u
 #define SL6801_VIEWTASK_ENTRY_OFF   0x10u
 #define SL6801_VIEWTASK_LOCAL_ENTRY 0x0Cu
 #define SL6801_VIEWTASK_PRIO_OFF    0x20u
 #define SL6801_VIEWTASK_SEL_OFF     0x54u
 
-static const struct {
+/*
+ * Firmware profiles.
+ *
+ * The stock builds are different compilations of the same platform, so the
+ * patch sites cannot be shared by address.  A profile is selected at reset
+ * by a 32-bit FNV-1a hash of a fixed 256-byte block of XIP code
+ * (0x00C0F000) - a block that differs between the touch and the key-only
+ * build.  Unknown images get no patches, exactly like custom firmware.
+ */
+#define SL6801_FW_FP_ADDR  0x00C0F000u
+#define SL6801_FW_FP_LEN   256u
+
+typedef struct {
     uint32_t addr;
     uint16_t value;
-} sl6801_viewtask_static_patches[] = {
+} SL6801Patch16;
+
+static const SL6801Patch16 sl6801_viewtask_static_patches_touch[] = {
     /*
      * Hybrid code cave at 0x00400100 (unused context-2 bank RAM):
      *   ldr  r3, [r4, #0x54]   ; task selector
@@ -2861,6 +2976,211 @@ static const struct {
     /* trans_send_to_view: deliver for a LOCAL (type 0) target too. */
     { 0x00D42280, 0x2B00 },   /* cmp r3, #0 */
 };
+
+/*
+ * Key-only firmware (panel GC9106, ADC key ladder, no CST726 touch driver).
+ *
+ * Every site below was matched from the touch build by code signature (the
+ * same function bodies are 0x1060/0x2B0 bytes apart); the runtime RAM
+ * mailbox helpers at 0x0080D8xx are byte-identical in both builds, only the
+ * XIP addresses and the queue-send target move.
+ */
+static const SL6801Patch16 sl6801_viewtask_static_patches_key[] = {
+    /*
+     * Hybrid code cave at 0x00400100:
+     *   ldr  r3, [r4, #0x54]   ; task selector
+     *   cmp  r3, #3
+     *   bne  1f
+     *   str  r0, [r4, #4]      ; local context
+     *   b.w  0xd6c854          ; -> remote mailbox body
+     * 1:
+     *   str  r7, [r4, #16]     ; original local store (r7 == 0)
+     *   str  r0, [r4, #4]
+     *   b.w  0xd6c82a          ; -> common tail
+     */
+    { 0x00400100, 0x6D63 },
+    { 0x00400102, 0x2B03 },
+    { 0x00400104, 0xD102 },
+    { 0x00400106, 0x6060 },
+    { 0x00400108, 0xF16C },
+    { 0x0040010A, 0x9BA4 },
+    { 0x0040010C, 0x6127 },
+    { 0x0040010E, 0x6060 },
+    { 0x00400110, 0xF16C },
+    { 0x00400112, 0x9B8B },
+    /* FUN_00d6c7cc local branch: jump to the cave after cf9974(). */
+    { 0x00D6C826, 0xF693 },
+    { 0x00D6C828, 0x9C6B },
+    /* Remote body tail: entry stays in TCB[+0x0C], handle goes to TCB[+8]. */
+    { 0x00D6C87E, 0x6923 },   /* ldr r3, [r4, #16] */
+    { 0x00D6C880, 0x6123 },   /* str r3, [r4, #12] */
+    { 0x00D6C882, 0x60A0 },   /* str r0, [r4, #8] */
+    /* FUN_00cf958c: skip the context-2 mailbox notify/ack wait. */
+    { 0x00CF9620, 0xBF00 },
+    { 0x00CF9622, 0xBF00 },
+    { 0x00CF9624, 0xBF00 },
+    { 0x00CF9626, 0xBF00 },
+    { 0x00CF9640, 0xE7AC },   /* b.n 0xcf959c (return handle) */
+    /* trans_send_to_view equivalent: deliver for LOCAL (type 0) too. */
+    { 0x00D42420, 0x2B00 },   /* cmp r3, #0 */
+};
+
+static const SL6801Patch16 sl6801_viewtask_runtime_common[] = {
+    /* Descriptor is patched from SP; these are the RAM mailbox helpers. */
+    { 0x0080DA12, 0xBF00 },   /* drop cpu-id reject */
+    { 0x0080D968, 0xBF00 },   /* drop consumer-id reject */
+    { 0x0080D840, 0xBF00 },   /* no notify-ring retry */
+    { 0x0080D864, 0xBF00 },   /* no notify-ring retry */
+    { 0x0080D928, 0xBF00 },   /* nop cbz after core-id */
+    { 0x0080D87C, 0x2600 },   /* movs r6, #0 */
+    { 0x0080D87E, 0xBF00 },   /* was ldrb.w r6,[r4,#0x28] */
+    /* Signal the ring events locally instead of via context 2. */
+    { 0x0080D8A8, 0x4608 },   /* mov r0, r1 */
+    { 0x0080D98E, 0x4608 },   /* mov r0, r1 */
+};
+
+/*
+ * Key-only build: its view queue is created with the "remote notify" byte
+ * (+0x29) set, so the enqueue/drain helpers take the skip branch and never
+ * signal the local event.  NOP those checks.
+ */
+static const SL6801Patch16 sl6801_viewtask_runtime_key[] = {
+    { 0x0080D8A2, 0xBF00 },   /* was cbnz r5, 0x80d8cc */
+    { 0x0080D988, 0xBF00 },   /* was cbnz r5, 0x80d9b2 */
+};
+
+static const SL6801Patch16 sl6801_viewtask_runtime_bl_touch[] = {
+    { 0x0080D8AA, 0xF0EC }, { 0x0080D8AC, 0xF7F8 }, /* bl 0xcfa89e */
+    { 0x0080D990, 0xF0EC }, { 0x0080D992, 0xF785 }, /* bl 0xcfa89e */
+};
+
+static const SL6801Patch16 sl6801_viewtask_runtime_bl_key[] = {
+    { 0x0080D8AA, 0xF0EB }, { 0x0080D8AC, 0xF7C8 }, /* bl 0xcf983e */
+    { 0x0080D990, 0xF0EB }, { 0x0080D992, 0xF755 }, /* bl 0xcf983e */
+};
+
+typedef struct {
+    const char *name;
+    uint32_t    fp_hash;
+    const SL6801Patch16 *static_patches;
+    size_t      static_count;
+    const SL6801Patch16 *runtime_bl;
+    size_t      runtime_bl_count;
+    const SL6801Patch16 *runtime_extra;
+    size_t      runtime_extra_count;
+    uint32_t    bp_pc;
+    /* DSP write stubs are only patched when both addresses are non-zero. */
+    uint32_t    dsp_stub_a;
+    uint32_t    dsp_stub_b;
+} SL6801FwProfile;
+
+static const SL6801FwProfile sl6801_fw_profiles[] = {
+    {
+        .name = "SL6801 stock, touch (CST726 + ST7735S)",
+        .fp_hash = 0x0A083334u,
+        .static_patches = sl6801_viewtask_static_patches_touch,
+        .static_count = ARRAY_SIZE(sl6801_viewtask_static_patches_touch),
+        .runtime_bl = sl6801_viewtask_runtime_bl_touch,
+        .runtime_bl_count = ARRAY_SIZE(sl6801_viewtask_runtime_bl_touch),
+        .runtime_extra = NULL,
+        .runtime_extra_count = 0,
+        .bp_pc = 0x00CFB2D0u,
+        .dsp_stub_a = 0x00814F98u,
+        .dsp_stub_b = 0x0081506Cu,
+    },
+    {
+        .name = "SL6801 stock, keys only (GC9106, no touch)",
+        .fp_hash = 0xC927403Au,
+        .static_patches = sl6801_viewtask_static_patches_key,
+        .static_count = ARRAY_SIZE(sl6801_viewtask_static_patches_key),
+        .runtime_bl = sl6801_viewtask_runtime_bl_key,
+        .runtime_bl_count = ARRAY_SIZE(sl6801_viewtask_runtime_bl_key),
+        .runtime_extra = sl6801_viewtask_runtime_key,
+        .runtime_extra_count = ARRAY_SIZE(sl6801_viewtask_runtime_key),
+        .bp_pc = 0x00CFA268u,
+        .dsp_stub_a = 0x00815008u,
+        .dsp_stub_b = 0x008150DCu,
+    },
+};
+
+/*
+ * Key-only HLE: its stock boot never initialises the view context
+ * (*0x81CE00 stays NULL), so view_page_create() refuses and the UI stays
+ * black.  This cave runs once from the ViewTask loop (after the display
+ * and indev were registered) and calls watch_view_init() + page 1.
+ *
+ *   0x00400120:
+ *     push {r4, lr}
+ *     ldr  r0, =0x004F0F10
+ *     ldrb r1, [r0]
+ *     cbnz r1, 1f
+ *     movs r1, #1
+ *     strb r1, [r0]
+ *     bl   0xD262D4        ; watch_view_init
+ *     movs r0, #1
+ *     bl   0xD25A4C        ; view_page_create(1)
+ *   1: bl  0xD005D0        ; original loop call
+ *     pop  {r4, pc}
+ */
+static const uint8_t sl6801_key_view_hle[] = {
+    0x10, 0xb5, 0x40, 0xf6, 0x10, 0x70, 0xc0, 0xf2, 0x4f, 0x00, 0x01, 0x78,
+    0x00, 0x29, 0x06, 0xd1, 0x01, 0x21, 0x01, 0x70, 0x26, 0xf1, 0xce, 0xd8,
+    0x01, 0x20, 0x25, 0xf1, 0x87, 0xdc, 0x38, 0x46, 0x48, 0xf1, 0xf0, 0xdc,
+    0x00, 0xf1, 0x44, 0xda, 0x10, 0xbd,
+};
+static const uint8_t sl6801_key_view_hle_patch[] = {
+    0x05, 0xf7, 0xf1, 0xdf, /* bl 0x00400120 */
+};
+
+static void sl6801_key_view_hle_apply(SL6801MachineState *s)
+{
+    uint8_t *xip = (uint8_t *)memory_region_get_ram_ptr(&s->xip);
+    uint8_t *bank4 = (uint8_t *)memory_region_get_ram_ptr(&s->bank004_ram);
+    uint8_t zero = 0;
+
+    if (!xip || !bank4) {
+        return;
+    }
+    if (getenv("SL6801_NO_VIEW_HLE")) {
+        fprintf(stderr, "sl6801: key-only view HLE disabled by env\n");
+        return;
+    }
+    memcpy(bank4 + 0x120, sl6801_key_view_hle, sizeof(sl6801_key_view_hle));
+    memcpy(xip + (0x00CFA13Au - SL6801_XIP_BASE), sl6801_key_view_hle_patch,
+           sizeof(sl6801_key_view_hle_patch));
+    /* clear the one-shot flag */
+    cpu_physical_memory_write(0x004F0F10u, &zero, sizeof(zero));
+    fprintf(stderr, "sl6801: key-only view HLE applied\n");
+}
+
+static uint32_t sl6801_fw_fingerprint(void)
+{
+    uint8_t buf[SL6801_FW_FP_LEN];
+    uint32_t h = 0x811C9DC5u;
+    size_t i;
+
+    cpu_physical_memory_read(SL6801_FW_FP_ADDR, buf, sizeof(buf));
+    for (i = 0; i < sizeof(buf); i++) {
+        h = (h ^ buf[i]) * 0x01000193u;
+    }
+    return h;
+}
+
+static const SL6801FwProfile *sl6801_fw_select(void)
+{
+    uint32_t h = sl6801_fw_fingerprint();
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(sl6801_fw_profiles); i++) {
+        if (sl6801_fw_profiles[i].fp_hash == h) {
+            sl6801_fw_profile = (int)i;
+            return &sl6801_fw_profiles[i];
+        }
+    }
+    sl6801_fw_profile = -1;
+    fprintf(stderr, "sl6801: no stock-firmware profile for fp=%08x\n", h);
+    return NULL;
+}
 
 static void sl6801_viewtask_write16(uint32_t addr, uint16_t value)
 {
@@ -2943,15 +3263,22 @@ static void sl6801_time_hle_apply(SL6801MachineState *s)
 
 static void sl6801_viewtask_apply_static(SL6801MachineState *s)
 {
+    const SL6801FwProfile *p = sl6801_fw_select();
     size_t i;
 
     (void)s;
-    for (i = 0; i < ARRAY_SIZE(sl6801_viewtask_static_patches); i++) {
-        sl6801_viewtask_write16(sl6801_viewtask_static_patches[i].addr,
-                                sl6801_viewtask_static_patches[i].value);
+    if (!p) {
+        return;
     }
-    fprintf(stderr, "sl6801: VIEWTASK static patches applied (%zu halfwords)\n",
-            ARRAY_SIZE(sl6801_viewtask_static_patches));
+    for (i = 0; i < p->static_count; i++) {
+        sl6801_viewtask_write16(p->static_patches[i].addr,
+                                p->static_patches[i].value);
+    }
+    fprintf(stderr, "sl6801: VIEWTASK static patches applied (%zu halfwords, %s)\n",
+            p->static_count, p->name);
+    if (sl6801_fw_profile == 1) {
+        sl6801_key_view_hle_apply(s);
+    }
 }
 
 /*
@@ -2965,6 +3292,14 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
     uint8_t type_before, pri_before, sel_before;
     uint8_t zero = 0;
     uint32_t entry_le, entry;
+    const SL6801FwProfile *p;
+    size_t i;
+
+    if (sl6801_fw_profile < 0 ||
+        (size_t)sl6801_fw_profile >= ARRAY_SIZE(sl6801_fw_profiles)) {
+        return;
+    }
+    p = &sl6801_fw_profiles[sl6801_fw_profile];
 
     if (sp < SL6801_SRAM_BASE ||
         sp + SL6801_VIEWTASK_SEL_OFF + 1 >
@@ -2996,12 +3331,12 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
     /*
      * RAM patches (mailbox helpers).  These addresses only contain the code
      * after the early XIP->SRAM copy, hence they are applied here and not at
-     * reset.
+     * reset.  Both stock builds share this small RTOS code byte for byte.
      */
-    sl6801_viewtask_write16(0x0080DA12, 0xBF00); /* drop cpu-id reject */
-    sl6801_viewtask_write16(0x0080D968, 0xBF00); /* drop consumer-id reject */
-    sl6801_viewtask_write16(0x0080D840, 0xBF00); /* no notify-ring retry */
-    sl6801_viewtask_write16(0x0080D864, 0xBF00); /* no notify-ring retry */
+    for (i = 0; i < ARRAY_SIZE(sl6801_viewtask_runtime_common); i++) {
+        sl6801_viewtask_write16(sl6801_viewtask_runtime_common[i].addr,
+                                sl6801_viewtask_runtime_common[i].value);
+    }
 
     /*
      * Page-message queue (object 0x832050, reached through TCB[+8]+0x0c) is
@@ -3020,9 +3355,6 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
      * Forcing xCoreID to 0 makes the equality pass on CPU0 and selects the
      * LOCAL semaphore/notify path used by a CPU0 task.
      */
-    sl6801_viewtask_write16(0x0080D928, 0xBF00); /* nop cbz after core-id */
-    sl6801_viewtask_write16(0x0080D87C, 0x2600); /* movs r6, #0 */
-    sl6801_viewtask_write16(0x0080D87E, 0xBF00); /* was ldrb.w r6,[r4,#0x28] */
 
     /*
      * Wake the page-pump task on CPU0.
@@ -3039,9 +3371,6 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
      * address, so the original "movs r0, #1" becomes "mov r0, r1" and the
      * BL target changes from 0x80d84c to 0xcfa89e.
      */
-    sl6801_viewtask_write16(0x0080D8A8, 0x4608); /* mov r0, r1 */
-    sl6801_viewtask_write16(0x0080D8AA, 0xF0EC); /* bl 0xcfa89e */
-    sl6801_viewtask_write16(0x0080D8AC, 0xF7F8);
 
     /*
      * Space-available notify for the same context-2 rings.
@@ -3067,9 +3396,14 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
      * player buttons do nothing.  Signal the event locally, exactly as
      * the CPU1 IPC consumer would.
      */
-    sl6801_viewtask_write16(0x0080D98E, 0x4608); /* mov r0, r1 */
-    sl6801_viewtask_write16(0x0080D990, 0xF0EC); /* bl 0xcfa89e (this PC) */
-    sl6801_viewtask_write16(0x0080D992, 0xF785);
+    for (i = 0; i < p->runtime_bl_count; i++) {
+        sl6801_viewtask_write16(p->runtime_bl[i].addr,
+                                p->runtime_bl[i].value);
+    }
+    for (i = 0; i < p->runtime_extra_count; i++) {
+        sl6801_viewtask_write16(p->runtime_extra[i].addr,
+                                p->runtime_extra[i].value);
+    }
 
     /*
      * DSP write stubs.
@@ -3085,16 +3419,21 @@ static void sl6801_viewtask_apply_runtime(SL6801MachineState *s, ARMCPU *cpu)
      * The DSP is not emulated; make the stubs report "everything written"
      * by returning r2 ("mov r0, r2; bx lr").  The MP3 decoder itself is
      * software (FUN_00819120) and is unaffected.
+     *
+     * The key-only build has its own copy of these RAM helpers at different
+     * addresses, so the profile carries them (0 = not known yet, skip).
      */
-    sl6801_viewtask_write16(0x00814F98, 0x4610); /* mov r0, r2 */
-    sl6801_viewtask_write16(0x00814F9A, 0x4770); /* bx lr */
-    sl6801_viewtask_write16(0x0081506C, 0x4610); /* mov r0, r2 */
-    sl6801_viewtask_write16(0x0081506E, 0x4770); /* bx lr */
+    if (p->dsp_stub_a && p->dsp_stub_b) {
+        sl6801_viewtask_write16(p->dsp_stub_a, 0x4610);     /* mov r0, r2 */
+        sl6801_viewtask_write16(p->dsp_stub_a + 2, 0x4770); /* bx lr */
+        sl6801_viewtask_write16(p->dsp_stub_b, 0x4610);     /* mov r0, r2 */
+        sl6801_viewtask_write16(p->dsp_stub_b + 2, 0x4770); /* bx lr */
+    }
 
     fprintf(stderr,
-            "sl6801: VIEWTASK patched (qemu-side) sp=0x%08x "
+            "sl6801: VIEWTASK patched (qemu-side, %s) sp=0x%08x "
             "type=%u->0 pri=%u->0 sel=%u entry=0x%08x\n",
-            sp, type_before, pri_before, sel_before, entry);
+            p->name, sp, type_before, pri_before, sel_before, entry);
 }
 
 static void sl6801_viewtask_resume(void *opaque)
@@ -3108,18 +3447,20 @@ static void sl6801_viewtask_vm_state(void *opaque, bool running,
 {
     SL6801MachineState *s = opaque;
     ARMCPU *cpu = s->armv7m.cpu;
+    uint32_t bp;
 
     if (running || state != RUN_STATE_DEBUG || !s->viewtask_bp_armed ||
-        cpu == NULL) {
+        cpu == NULL || sl6801_fw_profile < 0) {
         return;
     }
+    bp = sl6801_fw_profiles[sl6801_fw_profile].bp_pc;
     /* Only claim our own breakpoint; leave any other debug stop alone. */
-    if ((cpu->env.regs[15] & ~1u) != SL6801_VIEWTASK_BP_PC) {
+    if ((cpu->env.regs[15] & ~1u) != bp) {
         return;
     }
 
     sl6801_viewtask_apply_runtime(s, cpu);
-    cpu_breakpoint_remove(CPU(cpu), SL6801_VIEWTASK_BP_PC, BP_GDB);
+    cpu_breakpoint_remove(CPU(cpu), bp, BP_GDB);
     s->viewtask_bp_armed = false;
     s->viewtask_patched = true;
     qemu_bh_schedule(s->viewtask_resume_bh);
@@ -3127,11 +3468,14 @@ static void sl6801_viewtask_vm_state(void *opaque, bool running,
 
 static void sl6801_viewtask_arm(SL6801MachineState *s)
 {
+    uint32_t bp;
+
     if (!s->viewtask_local || s->viewtask_bp_armed || s->viewtask_patched ||
-        s->armv7m.cpu == NULL) {
+        s->armv7m.cpu == NULL || sl6801_fw_profile < 0) {
         return;
     }
-    if (cpu_breakpoint_insert(CPU(s->armv7m.cpu), SL6801_VIEWTASK_BP_PC,
+    bp = sl6801_fw_profiles[sl6801_fw_profile].bp_pc;
+    if (cpu_breakpoint_insert(CPU(s->armv7m.cpu), bp,
                               BP_GDB, NULL) == 0) {
         s->viewtask_bp_armed = true;
     }
@@ -3741,25 +4085,24 @@ static void sl6801_init(MachineState *machine)
 
         /*
          * The context-2 control block must be visible in CPU1's private
-         * container as well (the shared alias does not forward the
-         * overlapping system_memory subregion reliably).
+         * container as well.  Keep it as an alias of the CPU0 copy: the
+         * real hardware has one shared block, and a port that installs
+         * its own CPU1 entry point writes it from CPU0.
          */
-        memory_region_init_ram(&s->ctx2_regs1, NULL, "sl6801.ctx2_regs1",
-                               0x10, &error_fatal);
-        {
-            uint8_t *p = (uint8_t *)memory_region_get_ram_ptr(&s->ctx2_regs1);
-
-            memset(p, 0, 0x10);
-            *(uint32_t *)(p + 0x00) = 0x00CF8A61;
-            *(uint32_t *)(p + 0x04) = 0x0087EB00;
-            *(uint32_t *)(p + 0x08) = 0x00C0EB07;
-        }
+        memory_region_init_alias(&s->ctx2_regs1, NULL, "sl6801.ctx2_regs1",
+                                 &s->ctx2_regs, 0, 0x10);
         memory_region_add_subregion_overlap(&s->armv7m2.container,
                                             0x30000600, &s->ctx2_regs1, 3);
 
         armv7m_load_kernel(ARM_CPU(s->armv7m2.cpu), NULL,
                            SL6801_CPU1_BOOT_BASE, SL6801_CPU1_BOOT_SIZE);
     }
+
+    /* Research release for a port-provided CPU1 entry (see the callback). */
+    s->cpu1_release_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                         sl6801_cpu1_release_tick, s);
+    timer_mod(s->cpu1_release_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
 
     /* Periodic PC sampler: catches tight hangs without false WFI reports. */
     s->hang_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sl6801_hang_tick, s);
