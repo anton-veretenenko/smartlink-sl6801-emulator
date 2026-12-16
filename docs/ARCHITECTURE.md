@@ -18,11 +18,16 @@ no separate SDK partition.
 `emulator/qemu/smartlink_sl6801.c` implements the machine:
 
 - CPU and SRAM windows, SPI NOR flash, mask ROM load;
-- LCD controller and DCS parser (`CASET`, `RASET`, `RAMWR`, ...);
+- clock controller with PLL lock bits and REQ/ACK clock gates that actually
+  gate the modeled KADC, DMA/LCD-DMA, PWM and LCDC blocks;
+- LCD controller and DCS parser (`CASET`, `RASET`, `RAMWR`, ...), panel RAM
+  for ST7735S/GC9106, power/sleep/booster state, backlight gating and LCD
+  DMA ordering checks;
 - touch (CST726/CST816D over I²C);
 - SD/MMC and FatFs block device;
 - audio DMA and codec, PCM tap to the host;
-- key ADC, PMU/CPLD, RTC, backlight;
+- key ADC, CPLD/PMU (including `+0x98` busy/ready handshakes and
+  read-modify-write state), RTC, backlight;
 - QOM properties and GUI API for switches, keys, screenshots, audio.
 
 ## GUI

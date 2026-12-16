@@ -40,7 +40,7 @@
 +arm_ss.add(when: 'CONFIG_SMARTLINK_SL6801', if_true: files('smartlink_sd.c'))
 --- /dev/null	2026-11-30 02:18:03.217462576 +0500
 +++ b/hw/arm/smartlink_sl6801.c
-@@ -0,0 +1,5035 @@
+@@ -0,0 +1,5833 @@
 +/*
 + * Smartlink SL6801 board emulation (M2 bring-up).
 + *
@@ -160,6 +160,15 @@
 + */
 +#define SL6801_KADC_SD_DETECT 0x0F00
 +
++/* Clock gate ids from the port's sl6801_regs.h / stock clock trace. */
++#define SL6801_GATE_DMA       0x21u
++#define SL6801_GATE_PWM       0x44u
++#define SL6801_GATE_KADC      0x54u
++#define SL6801_GATE_LCDC      0x5Cu
++#define SL6801_CLK_GATE_MAX   95u
++#define SL6801_CLK_GATE_ACK_OFF 0x60u
++#define SL6801_CLK_GATE_REQ_OFF 0x70u
++
 +/* CST816D sensor coordinate range; the driver accepts x == 128 (0x80). */
 +#define SL6801_TOUCH_X_MAX     128
 +#define SL6801_TOUCH_Y_MAX     159
@@ -268,7 +277,8 @@
 +    MemoryRegion rom_stub;
 +    MemoryRegion highrom;
 +    MemoryRegion dwt;
-+    MemoryRegion io_ones;
++    MemoryRegion io_clk;
++    uint32_t clk_reg[0x1000 / 4];
 +    MemoryRegion io_timer;
 +    MemoryRegion io_timer4;
 +    QEMUTimer *tmr[4];
@@ -276,6 +286,11 @@
 +    SL6801TimerCh tmr_ch[4];
 +    qemu_irq tmr_irq[4];
 +    MemoryRegion io_spi;
++    MemoryRegion io_gpio;
++    uint32_t gpio_reg[0x1000 / 4];
++    uint32_t gpio_out[4];
++    bool gpio_model;
++    bool gpio_trace;
 +    MemoryRegion io_lcd;
 +    MemoryRegion io_dma;
 +    MemoryRegion console;
@@ -335,6 +350,43 @@
 +    bool dcs_dirty;
 +
 +    /*
++     * Real panel RAM.  The controller RAM may be wider/taller than the
++     * visible glass (ST7735S 132x162, GC9106 130x160); the visible window
++     * starts at (panel_xoff, panel_yoff).  DCS writes use controller-RAM
++     * coordinates, exactly like the stock driver's CASET/RASET window.
++     * MADCTL's BGR bit and INVON are applied when the visible window is
++     * copied to the guest framebuffer / display surface.
++     */
++    uint16_t *panel_ram;
++    uint16_t panel_w;
++    uint16_t panel_h;
++    uint16_t panel_xoff;
++    uint16_t panel_yoff;
++    uint8_t dcs_madctl;
++    bool dcs_inv;
++    bool panel_native_bgr;
++    bool dcs_sleep;
++    bool dcs_display_on;
++    bool panel_off_white;
++
++    /*
++     * Panel power/protocol state.  A real GC9106 stays dark until the
++     * controller has been taken out of reset, the booster was enabled by
++     * the 0x80 power command and DISPON arrived.  Keeping these states
++     * separate lets the emulator reject an incomplete init sequence
++     * instead of showing pixels the hardware would not display, and makes
++     * the current state visible through QOM for debugging.
++     */
++    bool dcs_powered;
++    uint8_t dcs_power;
++    uint8_t dcs_colmod;
++    uint8_t dcs_last_cmd;
++    uint32_t dcs_cmd_count;
++    bool panel_needs_power_cmd;
++    bool panel_trace;
++    bool panel_welcome;
++
++    /*
 +     * Panel DMA channel (descriptor at 0x40001040).  The stock display
 +     * driver flushes LVGL bands by pushing a RAM buffer to the panel data
 +     * port 0x40095030.  Without this transfer the rendered frame never
@@ -348,6 +400,17 @@
 +    uint32_t lcddma_dev;
 +    uint32_t lcddma_len;
 +    uint32_t lcddma_status;
++    /*
++     * The stock display path programs channel 1 (control/config and the
++     * top count word) before it sends the first panel command.  Track that
++     * order so the emulator can reject an init stream that arrives while
++     * the LCD DMA route is still unconfigured; this is what the old port
++     * did (dma_init() after gc9106_lcd_init()).
++     */
++    bool lcddma_configured;
++    bool lcddma_started;
++    bool panel_before_dma;
++    uint32_t panel_dma_dropped;
 +
 +    /*
 +     * Generic DMA controller (0x40001000, 8 channels).  Channel 1 is the
@@ -390,6 +453,20 @@
 +
 +    /* DWT */
 +    uint32_t cpld_status;
++    /*
++     * CPLD board-glue registers (0x40085000 + offset).  Most are simple
++     * read/write words; +0x98 is a command/status register:
++     *   ctrl bits 16 and 19 request the core-LDO / rail handshake,
++     *   read bits 25 and 29 mirror those requests (and are only present
++     *   when the corresponding control bit is set), bit 31 is busy while
++     *   the requested operation is pending.  Low bits 4:0 / 12:8 are the
++     *   voltage-select fields and are read back so RMW code preserves them.
++     */
++    uint32_t cpld_regs[0x200 / 4];
++    uint32_t cpld98_ctrl;
++    uint32_t cpld98_applied;
++    uint32_t cpld98_pending;
++    int cpld98_busy;
 +    /*
 +     * CPLD +0xD0 is the reset/power-down handshake used by the stock
 +     * screen-off path (FUN_00c39818):
@@ -837,28 +914,118 @@
 +              SL6801_TOUCH_REKICK_MS * 1000000ULL);
 +}
 +
-+static uint64_t sl6801_ones_read(void *opaque, hwaddr offset, unsigned size)
++/*
++ * 0x40080000 clock controller model.
++ *
++ * Previously this region was an all-ones stub: reads of 0x60..0x7e
++ * returned 0xffffffff and 0x00/0x10 returned a fake ready bit.  That hid
++ * missing clock-gate/PLL enables and made stock "is gate already enabled"
++ * checks (ROM 0x2518) skip the actual enable write.
++ *
++ * Now registers are backed by clk_reg[] and ready bits only appear after
++ * the firmware has enabled the corresponding bit:
++ *   - PLL core/cpu/aux (+0x00/+0x08/+0x10): lock bit28 is set only when
++ *     both enable bits 31:30 are written;
++ *   - gate ACK words (+0x60/+0x64/+0x68): read as stored_ack & stored_req,
++ *     so a gate reports ready only after REQ and ACK bits are set;
++ *   - CPU/AHB (+0x40/+0x48): bit31 is the divider "busy" flag (0 = done),
++ *     so writes leave it clear; the ROM polls until it reads back 0.
++ */
++static uint32_t sl6801_clk_word_value(SL6801MachineState *s, uint32_t idx)
++{
++    uint32_t v = s->clk_reg[idx];
++
++    switch (idx) {
++    case 0x00 / 4:      /* core PLL */
++    case 0x08 / 4:      /* cpu PLL */
++    case 0x10 / 4:      /* aux PLL */
++        if ((v & 0xc0000000u) == 0xc0000000u) {
++            v |= (1u << 28);
++        } else {
++            v &= ~(1u << 28);
++        }
++        break;
++    case 0x60 / 4:      /* gate ACK bank 0 (ids 0..31) */
++    case 0x64 / 4:      /* gate ACK bank 1 (ids 32..63) */
++    case 0x68 / 4:      /* gate ACK bank 2 (ids 64..95) */
++        v &= s->clk_reg[idx + 4];   /* REQ word is ACK + 0x10 */
++        break;
++    default:
++        break;
++    }
++    return v;
++}
++
++/*
++ * A peripheral clock is running only when both its REQ and ACK bits are set.
++ * The two gate register banks are laid out as ACK at +0x60 (ids 0..31),
++ * +0x64 (32..63), +0x68 (64..95) and REQ at +0x70, +0x74, +0x78.
++ */
++static bool sl6801_clk_gate_enabled(SL6801MachineState *s, unsigned id)
++{
++    unsigned bank;
++    uint32_t bit;
++
++    if (id > SL6801_CLK_GATE_MAX) {
++        return false;
++    }
++    bank = id / 32u;
++    bit = 1u << (id % 32u);
++    return ((s->clk_reg[(SL6801_CLK_GATE_ACK_OFF / 4u) + bank] &
++             s->clk_reg[(SL6801_CLK_GATE_REQ_OFF / 4u) + bank] & bit) != 0);
++}
++
++static uint64_t sl6801_clk_read(void *opaque, hwaddr offset, unsigned size)
 +{
 +    SL6801MachineState *s = opaque;
 +    uint64_t value = 0;
 +
-+    /*
-+     * Early ROM clock/pinmux init polls ready bits in 0x60..0x7c, but
-+     * expects the busy bit in 0x40 to be clear.  A blanket 0xffffffff
-+     * hangs on the latter, so return ones only for the ready window.
-+     */
-+    if (offset >= 0x60 && offset < 0x80) {
-+        value = 0xFFFFFFFF;
-+    } else if (offset == 0x00 || offset == 0x10) {
-+        value = 0x10000000; /* ready bits polled by clock/SPI/I2C init */
++    if (offset < sizeof(s->clk_reg)) {
++        uint32_t word = sl6801_clk_word_value(s, (uint32_t)(offset >> 2));
++        unsigned shift = (unsigned)(offset & 3) * 8;
++        uint32_t mask = (size >= 4) ? 0xffffffffu
++                                    : ((1u << (size * 8)) - 1u);
++        value = (word >> shift) & mask;
 +    }
-+    sl6801_trace_mmio(s, "ones", offset, value, size, false);
++    sl6801_trace_mmio(s, "clk", offset, value, size, false);
 +    return value;
 +}
 +
-+static void sl6801_ones_write(void *opaque, hwaddr offset, uint64_t value,
-+                              unsigned size)
++static void sl6801_clk_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
 +{
++    SL6801MachineState *s = opaque;
++
++    sl6801_trace_mmio(s, "clk", offset, value, size, true);
++    if (offset >= sizeof(s->clk_reg)) {
++        return;
++    }
++
++    uint32_t idx = (uint32_t)(offset >> 2);
++    unsigned shift = (unsigned)(offset & 3) * 8;
++    uint32_t mask = (size >= 4) ? 0xffffffffu
++                                : ((1u << (size * 8)) - 1u);
++    uint32_t cur = s->clk_reg[idx];
++    uint32_t w = (uint32_t)value & mask;
++
++    if (size >= 4) {
++        cur = w;
++    } else {
++        cur = (cur & ~(mask << shift)) | (w << shift);
++    }
++
++    if (idx == 0x40 / 4 || idx == 0x48 / 4) {
++        /* CPU/AHB divider busy bit31: update finishes immediately. */
++        cur &= ~(1u << 31);
++    }
++    s->clk_reg[idx] = cur;
++}
++
++static void sl6801_clk_reset(void *opaque)
++{
++    SL6801MachineState *s = opaque;
++
++    memset(s->clk_reg, 0, sizeof(s->clk_reg));
 +}
 +
 +static uint64_t sl6801_timer_read(void *opaque, hwaddr offset, unsigned size)
@@ -895,11 +1062,82 @@
 +static void sl6801_all_ones_write(void *opaque, hwaddr offset,
 +                                  uint64_t value, unsigned size)
 +{
++    SL6801MachineState *s = opaque;
++
++    sl6801_trace_mmio(s, "ones", offset, value, size, true);
 +}
 +
 +static const MemoryRegionOps sl6801_all_ones_ops = {
 +    .read = sl6801_all_ones_read,
 +    .write = sl6801_all_ones_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++/*
++ * GPIO block 0x40081000: four ports, 0x40 bytes apart.
++ *   +0x00 mux (4 bits/pin), +0x14 direction (2 bits/pin),
++ *   +0x24/+0x2c drive A/B, +0x34 set, +0x38 clear.
++ * The real chip has no readable output-latch register in this window; for
++ * emulator debugging we expose it at port+0x3c and through the gpio-out*
++ * QOM properties.  The rest of the 0x40081000 page keeps the old
++ * all-ones stub behaviour for the SPI/LCD paths that share the block.
++ */
++static uint64_t sl6801_gpio_read(void *opaque, hwaddr offset, unsigned size)
++{
++    SL6801MachineState *s = opaque;
++    uint64_t value;
++
++    if (offset < 0x100u) {
++        unsigned port = offset >> 6;
++        unsigned reg = offset & 0x3fu;
++
++        if (reg == 0x3cu) {
++            value = s->gpio_out[port];
++        } else {
++            value = s->gpio_reg[offset >> 2];
++        }
++    } else {
++        value = 0xffffffffu;
++    }
++    sl6801_trace_mmio(s, "gpio", offset, value, size, false);
++    return value;
++}
++
++static void sl6801_gpio_write(void *opaque, hwaddr offset, uint64_t value,
++                              unsigned size)
++{
++    SL6801MachineState *s = opaque;
++
++    if (offset < sizeof(s->gpio_reg)) {
++        s->gpio_reg[offset >> 2] = (uint32_t)value;
++    }
++    if (offset < 0x100u) {
++        unsigned port = offset >> 6;
++        unsigned reg = offset & 0x3fu;
++
++        if (reg == 0x34u) {
++            s->gpio_out[port] |= (uint32_t)value;
++        } else if (reg == 0x38u) {
++            s->gpio_out[port] &= ~(uint32_t)value;
++        }
++        if (s->gpio_trace) {
++            fprintf(stderr,
++                    "sl6801-gpio W off=%03" PRIx64 " val=%08" PRIx64
++                    " out=%08x/%08x/%08x/%08x pc=%08x\n",
++                    (uint64_t)offset, value, s->gpio_out[0], s->gpio_out[1],
++                    s->gpio_out[2], s->gpio_out[3], sl6801_guest_pc());
++        }
++    }
++    sl6801_trace_mmio(s, "gpio", offset, value, size, true);
++}
++
++static const MemoryRegionOps sl6801_gpio_ops = {
++    .read = sl6801_gpio_read,
++    .write = sl6801_gpio_write,
 +    .endianness = DEVICE_NATIVE_ENDIAN,
 +    .impl.min_access_size = 1,
 +    .impl.max_access_size = 4,
@@ -1088,19 +1326,20 @@
 +{
 +    SL6801MachineState *s = opaque;
 +    unsigned idx = offset / 4;
++    bool clocked = sl6801_clk_gate_enabled(s, SL6801_GATE_KADC);
 +
 +    if (offset >= 0x24 && offset <= 0xB4 && (offset & 0xF) == 4) {
 +        unsigned ch = (offset - 0x24) / 0x10;
-+        uint64_t value = SL6801_KADC_IDLE;
++        uint64_t value = 0;
 +
-+        if (ch < SL6801_KADC_CHANNELS) {
++        if (clocked && ch < SL6801_KADC_CHANNELS) {
 +            value = s->kadc_raw[ch] & 0xFFF;
 +        }
 +        sl6801_trace_mmio(s, "kadc_result", offset, value, size, false);
 +        return value;
 +    }
 +    if (offset < 0x100 && (offset & 3) == 0) {
-+        return s->kadc_reg[idx];
++        return clocked ? s->kadc_reg[idx] : 0;
 +    }
 +    return 0;
 +}
@@ -1111,6 +1350,10 @@
 +    SL6801MachineState *s = opaque;
 +    unsigned idx = offset / 4;
 +
++    /* The KADC block ignores bus writes while its clock gate (0x54) is off. */
++    if (!sl6801_clk_gate_enabled(s, SL6801_GATE_KADC)) {
++        return;
++    }
 +    if (offset < 0x100 && (offset & 3) == 0) {
 +        s->kadc_reg[idx] = (uint32_t)value;
 +    }
@@ -1268,10 +1511,13 @@
 +static uint64_t sl6801_pwm_read(void *opaque, hwaddr offset, unsigned size)
 +{
 +    SL6801MachineState *s = opaque;
-+    uint32_t word = sl6801_pwm_reg_read(s, offset & ~3u);
++    uint32_t word = 0;
 +    uint64_t value;
 +    unsigned shift = (offset & 3) * 8;
 +
++    if (sl6801_clk_gate_enabled(s, SL6801_GATE_PWM)) {
++        word = sl6801_pwm_reg_read(s, offset & ~3u);
++    }
 +    switch (size) {
 +    case 1:
 +        value = (word >> shift) & 0xFF;
@@ -1291,10 +1537,15 @@
 +                             unsigned size)
 +{
 +    SL6801MachineState *s = opaque;
-+    uint32_t word = sl6801_pwm_reg_read(s, offset & ~3u);
++    uint32_t word;
 +    unsigned shift = (offset & 3) * 8;
 +    uint32_t mask;
 +
++    sl6801_trace_mmio(s, "pwm", offset, value, size, true);
++    if (!sl6801_clk_gate_enabled(s, SL6801_GATE_PWM)) {
++        return;
++    }
++    word = sl6801_pwm_reg_read(s, offset & ~3u);
 +    switch (size) {
 +    case 1:
 +        mask = 0xFFu << shift;
@@ -1309,7 +1560,6 @@
 +        break;
 +    }
 +    sl6801_pwm_reg_write(s, offset & ~3u, word);
-+    sl6801_trace_mmio(s, "pwm", offset, value, size, true);
 +
 +    if (offset < SL6801_PWM_CH3_BASE + 0x20) {
 +        hwaddr ch = SL6801_PWM_CH3_BASE;
@@ -1335,83 +1585,95 @@
 +static uint64_t sl6801_cpld_read(void *opaque, hwaddr offset, unsigned size)
 +{
 +    SL6801MachineState *s = opaque;
++    uint64_t val = 0;
 +
 +    if (offset == 0x98) {
-+        return s->cpld_status;
++        if (s->cpld98_busy > 0) {
++            s->cpld98_busy--;
++            if (s->cpld98_busy == 0) {
++                s->cpld98_applied = s->cpld98_pending;
++            }
++        }
++        val = s->cpld98_applied & ~(0x02000000u | 0x20000000u | 0x80000000u);
++        if (s->cpld98_applied & 0x00010000u) {
++            val |= 0x02000000u;          /* bit25: response to bit16 */
++        }
++        if (s->cpld98_applied & 0x00080000u) {
++            val |= 0x20000000u;          /* bit29: response to bit19 */
++        }
++        if (s->cpld98_busy > 0) {
++            val |= 0x80000000u;          /* bit31: operation still busy */
++        }
++        if (s->jack_present) {
++            val |= SL6801_CPLD_JACK_PRESENT;
++        }
++        sl6801_trace_mmio(s, "cpld", offset, val, size, false);
++        return val;
 +    }
 +    if (offset == 0xD0) {
 +        /* Reset/power-down handshake: bit1 reports "reset asserted". */
-+        return s->cpld_d0;
-+    }
-+    if (offset == 0x84) {
++        val = s->cpld_d0;
++    } else if (offset == 0x84) {
 +        /* Clock frequency in kHz (24 MHz crystal). */
-+        return 24000;
-+    }
-+    /*
-+     * RTC date/time registers.  The firmware's /dev/rtc read op
-+     * (0x80D4E4) loads *(0x81AAF8) == 0x40085000 and decodes:
-+     *   +0x04: [22:16] year (2-digit), [11:8] month, [4:0] day
-+     *   +0x08: [26:24] weekday, [20:16] hour, [13:8] minute, [5:0] second
-+     * Feeding the host wall clock here makes the stock UI show real time.
-+     */
-+    if (offset == 0x04 || offset == 0x08) {
++        val = 24000;
++    } else if (offset == 0x04 || offset == 0x08) {
++        /*
++         * RTC date/time registers.  The firmware's /dev/rtc read op
++         * (0x80D4E4) loads *(0x81AAF8) == 0x40085000 and decodes:
++         *   +0x04: [22:16] year (2-digit), [11:8] month, [4:0] day
++         *   +0x08: [26:24] weekday, [20:16] hour, [13:8] minute, [5:0] second
++         * Feeding the host wall clock here makes the stock UI show real time.
++         */
 +        struct tm tmv;
 +
-+        if (!sl6801_rtc_localtime(s, &tmv)) {
-+            return 0;
-+        }
-+        if (offset == 0x04) {
-+            unsigned year = (unsigned)(tmv.tm_year + 1900) % 100;
-+            unsigned mon = (unsigned)(tmv.tm_mon + 1);
-+            unsigned day = (unsigned)tmv.tm_mday;
++        if (sl6801_rtc_localtime(s, &tmv)) {
++            if (offset == 0x04) {
++                unsigned year = (unsigned)(tmv.tm_year + 1900) % 100;
++                unsigned mon = (unsigned)(tmv.tm_mon + 1);
++                unsigned day = (unsigned)tmv.tm_mday;
 +
-+            return ((uint64_t)(year & 0x7f) << 16) |
-+                   ((uint64_t)(mon & 0xf) << 8) |
-+                   (uint64_t)(day & 0x1f);
++                val = ((uint64_t)(year & 0x7f) << 16) |
++                      ((uint64_t)(mon & 0xf) << 8) |
++                      (uint64_t)(day & 0x1f);
++            } else {
++                val = ((uint64_t)(tmv.tm_wday & 0x7) << 24) |
++                      ((uint64_t)(tmv.tm_hour & 0x1f) << 16) |
++                      ((uint64_t)(tmv.tm_min & 0x3f) << 8) |
++                      (uint64_t)(tmv.tm_sec & 0x3f);
++            }
 +        }
-+        return ((uint64_t)(tmv.tm_wday & 0x7) << 24) |
-+               ((uint64_t)(tmv.tm_hour & 0x1f) << 16) |
-+               ((uint64_t)(tmv.tm_min & 0x3f) << 8) |
-+               (uint64_t)(tmv.tm_sec & 0x3f);
-+    }
-+    if (offset == 0x2C) {
-+        return s->rtc_status;
-+    }
-+    if (offset == 0x10) {
-+        return s->rtc_alarm0;
-+    }
-+    if (offset == 0x18) {
++    } else if (offset == 0x2C) {
++        val = s->rtc_status;
++    } else if (offset == 0x10) {
++        val = s->rtc_alarm0;
++    } else if (offset == 0x18) {
 +        /* bit31 is the ALARM0 busy flag; never assert it. */
-+        return s->rtc_alarm0_en & ~0x80000000u;
-+    }
-+    if (offset == 0x20) {
-+        return s->rtc_alarm1;
-+    }
-+    if (offset == 0x24) {
-+        return s->rtc_alarm1_m;
-+    }
-+    if (offset == 0x30) {
-+        return s->rtc_mask30;
-+    }
-+    if (offset == 0x34) {
-+        return s->rtc_ack34;
-+    }
-+    if (offset == 0x104) {
-+        /* PMU command/status: bit 31 clears when the command is done. */
-+        return 0;
-+    }
-+    if (offset == 0x10C) {
++        val = s->rtc_alarm0_en & ~0x80000000u;
++    } else if (offset == 0x20) {
++        val = s->rtc_alarm1;
++    } else if (offset == 0x24) {
++        val = s->rtc_alarm1_m;
++    } else if (offset == 0x30) {
++        val = s->rtc_mask30;
++    } else if (offset == 0x34) {
++        val = s->rtc_ack34;
++    } else if (offset == 0x100 || offset == 0x104) {
++        /* Bridge control / PMU command status: bit 31 clears when done. */
++        val = 0;
++    } else if (offset == 0x10C) {
 +        /*
 +         * PMU register read.  The firmware selects the register through
 +         * +0x104 and reads the 8-bit result here.  See docs/pmu.md for the
 +         * register map used by the stock PMU driver.
 +         */
-+        return s->pmu_reg[s->pmu_reg_addr & 0xFF] & 0xFF;
++        val = s->pmu_reg[s->pmu_reg_addr & 0xFF] & 0xFF;
++    } else if (offset == 0x110) {
++        val = 0;
++    } else if (offset < sizeof(s->cpld_regs)) {
++        val = s->cpld_regs[offset / 4] >> ((offset & 3u) * 8u);
 +    }
-+    if (offset == 0x110) {
-+        return 0;
-+    }
-+    return 0;
++    sl6801_trace_mmio(s, "cpld", offset, val, size, false);
++    return val;
 +}
 +
 +static void sl6801_cpld_write(void *opaque, hwaddr offset, uint64_t value,
@@ -1421,18 +1683,25 @@
 +
 +    sl6801_trace_mmio(s, "cpld", offset, value, size, true);
 +    if (offset == 0x98) {
-+        /* Derive the ready bits the firmware polls after each write. */
-+        if (value & 0x00080000) {
-+            s->cpld_status |= 0x20000000;   /* bit 29: operation done */
++        /*
++         * Command/status register.  Mask the read-only status bits; keep
++         * the voltage-select fields and the two handshake request bits
++         * (16 = core LDO, 19 = rail switch).  Changing a request bit starts
++         * a short busy period; the matching read-only status bit (25/29)
++         * appears only after the request has been accepted.  Low-bit writes
++         * (voltage select) update immediately and do not touch the status.
++         */
++        uint32_t newval = (uint32_t)value &
++                          ~(0x02000000u | 0x20000000u | 0x80000000u);
++        uint32_t changed = (s->cpld98_ctrl ^ newval) &
++                           (0x00010000u | 0x00080000u);
++        s->cpld98_ctrl = newval;
++        if (changed) {
++            s->cpld98_pending = newval;
++            s->cpld98_busy = 2;
 +        } else {
-+            s->cpld_status &= ~0x20000000;
++            s->cpld98_applied = newval;
 +        }
-+        if (value & 0x00010000) {
-+            s->cpld_status |= 0x02000000;   /* bit 25: second stage done */
-+        } else {
-+            s->cpld_status &= ~0x02000000;
-+        }
-+        s->cpld_status &= ~0x80000000;      /* never busy */
 +    } else if (offset == 0xD0) {
 +        /*
 +         * Reset/power-down handshake.  The guest writes 0x8, polls
@@ -1507,6 +1776,9 @@
 +    } else if (offset == 0x34) {
 +        s->rtc_ack34 = (uint32_t)value;
 +    }
++    if (offset != 0x98 && offset < sizeof(s->cpld_regs)) {
++        s->cpld_regs[offset / 4] = (uint32_t)value;
++    }
 +}
 +
 +static void sl6801_cpld_reset(void *opaque)
@@ -1514,6 +1786,12 @@
 +    SL6801MachineState *s = opaque;
 +
 +    s->cpld_d0 = 0;
++    s->cpld_status = 0;
++    memset(s->cpld_regs, 0, sizeof(s->cpld_regs));
++    s->cpld98_ctrl = 0;
++    s->cpld98_applied = 0;
++    s->cpld98_pending = 0;
++    s->cpld98_busy = 0;
 +    s->sleeping = false;
 +    if (s->wake_fallback_timer) {
 +        timer_del(s->wake_fallback_timer);
@@ -1846,11 +2124,81 @@
 + */
 +#define SL6801_LCD_DRV_BUSY 0x0081D242
 +
-+/* Rebuild the 32-bit display surface from the guest RGB565 framebuffer. */
++static void sl6801_panel_config(SL6801MachineState *s)
++{
++    const char *p = getenv("SL6801_PANEL");
++
++    s->panel_w = 128;
++    s->panel_h = 160;
++    s->panel_xoff = 0;
++    s->panel_yoff = 0;
++    s->panel_native_bgr = false;
++    s->panel_off_white = false;
++    s->panel_needs_power_cmd = false;
++    if (p && !strcmp(p, "st7735s")) {
++        s->panel_w = 132;
++        s->panel_h = 162;
++        s->panel_xoff = 2;
++        s->panel_yoff = 1;
++        s->panel_native_bgr = true;
++    } else if (p && !strcmp(p, "gc9106")) {
++        s->panel_w = 130;
++        s->panel_h = 160;
++        s->panel_xoff = 2;
++        s->panel_yoff = 0;
++        s->panel_native_bgr = false;
++        s->panel_off_white = true;
++        s->panel_needs_power_cmd = true;
++    }
++    s->panel_ram = g_new0(uint16_t, (size_t)s->panel_w * s->panel_h);
++    s->dcs_madctl = 0;
++    s->dcs_inv = false;
++    s->dcs_powered = false;
++    s->dcs_power = 0;
++    s->dcs_colmod = 0;
++    s->dcs_last_cmd = 0;
++    s->dcs_cmd_count = 0;
++}
++
++static void sl6801_lcd_reset(void *opaque)
++{
++    SL6801MachineState *s = opaque;
++
++    if (s->panel_ram) {
++        memset(s->panel_ram, 0,
++               (size_t)s->panel_w * s->panel_h * sizeof(uint16_t));
++    }
++    s->dcs_cmd = 0;
++    s->dcs_nparam = 0;
++    s->dcs_value = 0;
++    s->dcs_x0 = 0;
++    s->dcs_x1 = 127;
++    s->dcs_y0 = 0;
++    s->dcs_y1 = 159;
++    s->dcs_cx = 0;
++    s->dcs_cy = 0;
++    s->dcs_ramwr = false;
++    s->dcs_dirty = true;
++    s->dcs_madctl = 0;
++    s->dcs_inv = false;
++    s->dcs_sleep = true;
++    s->dcs_display_on = false;
++    s->dcs_powered = false;
++    s->dcs_power = 0;
++    s->dcs_colmod = 0;
++    s->dcs_last_cmd = 0;
++    s->dcs_cmd_count = 0;
++    s->lcddma_configured = false;
++    s->lcddma_started = false;
++    s->panel_before_dma = false;
++    s->panel_dma_dropped = 0;
++}
++
++/* Rebuild the visible 128x160 surface from the controller panel RAM. */
 +static void sl6801_lcd2_flush(SL6801MachineState *s)
 +{
 +    DisplaySurface *srf = s->lcd_surface;
-+    const uint16_t *fb;
++    uint16_t *vis;
 +    uint32_t *pixels;
 +    int stride;
 +
@@ -1859,12 +2207,43 @@
 +    }
 +    s->dcs_dirty = false;
 +
-+    fb = (const uint16_t *)memory_region_get_ram_ptr(&s->fb);
++    vis = (uint16_t *)memory_region_get_ram_ptr(&s->fb);
 +    pixels = (uint32_t *)surface_data(srf);
 +    stride = surface_stride(srf) / 4;
 +    for (int y = 0; y < 160; y++) {
 +        for (int x = 0; x < 128; x++) {
-+            uint16_t v = fb[y * 128 + x];
++            uint32_t sx = (uint32_t)x + s->panel_xoff;
++            uint32_t sy = (uint32_t)y + s->panel_yoff;
++            uint16_t v = 0;
++
++            if (s->panel_ram && sx < s->panel_w && sy < s->panel_h) {
++                v = s->panel_ram[sy * s->panel_w + sx];
++            }
++            /* MADCTL BGR is interpreted by the controller; the panel's
++             * native wiring may already be BGR (ST7735S), so the visible
++             * swap is the XOR of the two. */
++            bool swap = ((s->dcs_madctl & 0x08) != 0) ^ s->panel_native_bgr;
++            if (swap) {
++                v = (uint16_t)(((v & 0x1f) << 11) |
++                               (v & 0x07e0) |
++                               ((v >> 11) & 0x1f));
++            }
++            /* The GC9106 init sends INVON but the glass still shows a
++             * non-inverted picture; the stock ST7735 init sends no
++             * INVON and is also non-inverted.  Keep dcs_inv as state
++             * only, do not apply it. */
++            if (!s->backlight_on || s->backlight_level == 0) {
++                /* Backlight off: the panel is black. */
++                v = 0x0000;
++            } else if (s->dcs_sleep || !s->dcs_display_on ||
++                       (s->panel_needs_power_cmd && !s->dcs_powered)) {
++                /* Panel asleep / display off / booster not enabled yet:
++                 * the GC9106 glass shows white, which is exactly what the
++                 * stock short/long power paths produce. */
++                v = s->panel_off_white ? 0xffff : 0x0000;
++            }
++            vis[y * 128 + x] = v;
++
 +            uint32_t r = ((v >> 11) & 0x1f) << 3;
 +            uint32_t g = ((v >> 5) & 0x3f) << 2;
 +            uint32_t b = (v & 0x1f) << 3;
@@ -1874,12 +2253,90 @@
 +    dpy_gfx_update(s->lcd_con, 0, 0, 128, 160);
 +}
 +
++static const char *sl6801_panel_state_name(const SL6801MachineState *s)
++{
++    if (s->dcs_sleep) {
++        return "off";
++    }
++    if (s->panel_needs_power_cmd && !s->dcs_powered) {
++        return "awake";
++    }
++    if (s->dcs_display_on) {
++        return "on";
++    }
++    return "idle";
++}
++
 +static void sl6801_lcd2_set_command(SL6801MachineState *s, uint8_t cmd)
 +{
++    if (!s->lcddma_configured) {
++        s->panel_before_dma = true;
++        s->panel_dma_dropped++;
++        if (s->panel_trace) {
++            fprintf(stderr,
++                    "sl6801-panel cmd=0x%02x DROPPED: LCD DMA channel 1 "
++                    "is not configured yet pc=%08x\n",
++                    cmd, sl6801_guest_pc());
++        }
++        return;
++    }
++
++    /* The stock bootloader may have sent an early init before the FIRM
++     * programmed the DMA route.  A real init command after the route is
++     * up starts a fresh sequence; forget the stale traffic. */
++    if (s->panel_before_dma && (cmd == 0x01 || cmd == 0x11 || cmd == 0xaf)) {
++        s->panel_before_dma = false;
++        s->panel_dma_dropped = 0;
++    }
++
 +    sl6801_lcd2_flush(s);
 +    s->dcs_cmd = cmd;
 +    s->dcs_nparam = 0;
 +    s->dcs_ramwr = false;
++    s->dcs_last_cmd = cmd;
++    s->dcs_cmd_count++;
++
++    if (s->panel_trace) {
++        fprintf(stderr,
++                "sl6801-panel cmd=0x%02x state=%s sleep=%d display=%d "
++                "powered=%d power=0x%02x pc=%08x\n",
++                cmd, sl6801_panel_state_name(s), s->dcs_sleep,
++                s->dcs_display_on, s->dcs_powered, s->dcs_power,
++                sl6801_guest_pc());
++    }
++
++    if (cmd == 0x01) {                  /* SWRESET */
++        if (s->panel_ram) {
++            memset(s->panel_ram, 0,
++                   (size_t)s->panel_w * s->panel_h * sizeof(uint16_t));
++        }
++        s->dcs_sleep = true;
++        s->dcs_display_on = false;
++        s->dcs_powered = false;
++        s->dcs_power = 0;
++        s->dcs_colmod = 0;
++        s->dcs_madctl = 0;
++        s->dcs_inv = false;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x21) {           /* INVON */
++        s->dcs_inv = true;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x20) {           /* INVOFF */
++        s->dcs_inv = false;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x11) {           /* SLPOUT */
++        s->dcs_sleep = false;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x10) {           /* SLPIN */
++        s->dcs_sleep = true;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x29) {           /* DISPON */
++        s->dcs_display_on = true;
++        s->dcs_dirty = true;
++    } else if (cmd == 0x28) {           /* DISPOFF */
++        s->dcs_display_on = false;
++        s->dcs_dirty = true;
++    }
 +
 +    if (cmd == 0x2c) {              /* RAMWR: enter pixel mode */
 +        s->dcs_ramwr = true;
@@ -1892,6 +2349,28 @@
 +{
 +    if (s->dcs_nparam < sizeof(s->dcs_param)) {
 +        s->dcs_param[s->dcs_nparam++] = b;
++    }
++    if (s->panel_trace) {
++        fprintf(stderr,
++                "sl6801-panel param cmd=0x%02x n=%u val=0x%02x state=%s "
++                "pc=%08x\n",
++                s->dcs_cmd, s->dcs_nparam, b,
++                sl6801_panel_state_name(s), sl6801_guest_pc());
++    }
++    if (s->dcs_nparam == 1) {
++        if (s->dcs_cmd == 0x36) {                   /* MADCTL */
++            s->dcs_madctl = b;
++            s->dcs_dirty = true;
++        } else if (s->dcs_cmd == 0x3a) {            /* COLMOD */
++            s->dcs_colmod = b;
++        } else if (s->dcs_cmd == 0xaf && b == 0x80) {
++            /* GC9106: AF takes the 0x80 power/display parameter.  The
++             * stock sequence is AF 80, not a separate 0x80 command; this
++             * is the point where the analog/booster section is enabled. */
++            s->dcs_power = b;
++            s->dcs_powered = true;
++            s->dcs_dirty = true;
++        }
 +    }
 +    if (s->dcs_nparam != 4) {
 +        return;
@@ -1912,10 +2391,8 @@
 +
 +static void sl6801_lcd2_put_pixel(SL6801MachineState *s, uint16_t v)
 +{
-+    uint16_t *fb = (uint16_t *)memory_region_get_ram_ptr(&s->fb);
-+
-+    if (s->dcs_cx < 128 && s->dcs_cy < 160) {
-+        fb[s->dcs_cy * 128 + s->dcs_cx] = v;
++    if (s->panel_ram && s->dcs_cx < s->panel_w && s->dcs_cy < s->panel_h) {
++        s->panel_ram[s->dcs_cy * s->panel_w + s->dcs_cx] = v;
 +        s->dcs_dirty = true;
 +    }
 +
@@ -2184,6 +2661,12 @@
 +    unsigned ch = (offset >> 6) & 7;
 +    uint64_t v = 0;
 +
++    if (!sl6801_clk_gate_enabled(s, SL6801_GATE_DMA)) {
++        sl6801_dma_debug(offset, 0, size, false);
++        sl6801_trace_mmio(s, "lcddma", offset, 0, size, false);
++        return 0;
++    }
++
 +    /*
 +     * The key-only stock build drives the panel through channel 1 of this
 +     * DMA block (0x40001040) and polls +0x14 for "idle + done":
@@ -2222,6 +2705,9 @@
 +
 +    sl6801_dma_debug(offset, value, size, true);
 +    sl6801_trace_mmio(s, "lcddma", offset, value, size, true);
++    if (!sl6801_clk_gate_enabled(s, SL6801_GATE_DMA)) {
++        return;
++    }
 +
 +    if (ch != 1) {
 +        if (reg == 9) {
@@ -2254,7 +2740,17 @@
 +        break;
 +    case 0x40:
 +        s->lcddma_ctrl = value;
++        if ((value & 0x633bf3bfu) == 0x002891a0u) {
++            s->lcddma_configured = true;
++            if (s->panel_trace) {
++                fprintf(stderr,
++                        "sl6801-panel LCD DMA channel 1 configured "
++                        "ctrl=0x%08x pc=%08x\n",
++                        (unsigned)value, sl6801_guest_pc());
++            }
++        }
 +        if (value & 0x40000000) {
++            s->lcddma_started = true;
 +            sl6801_lcddma_start(s);
 +            s->lcddma_ctrl = 0;
 +        }
@@ -2305,7 +2801,7 @@
 +    SL6801MachineState *s = opaque;
 +    uint64_t v = 0;
 +
-+    if (offset == 0x14) {
++    if (sl6801_clk_gate_enabled(s, SL6801_GATE_LCDC) && offset == 0x14) {
 +        v = 0x80000000;
 +    }
 +    sl6801_trace_mmio(s, "lcd2", offset, v, size, false);
@@ -2318,6 +2814,9 @@
 +    SL6801MachineState *s = opaque;
 +
 +    sl6801_trace_mmio(s, "lcd2", offset, value, size, true);
++    if (!sl6801_clk_gate_enabled(s, SL6801_GATE_LCDC)) {
++        return;
++    }
 +
 +    switch (offset) {
 +    case 0x24:                      /* command byte */
@@ -2679,9 +3178,9 @@
 +    .valid.max_access_size = 4,
 +};
 +
-+static const MemoryRegionOps sl6801_ones_ops = {
-+    .read = sl6801_ones_read,
-+    .write = sl6801_ones_write,
++static const MemoryRegionOps sl6801_clk_ops = {
++    .read = sl6801_clk_read,
++    .write = sl6801_clk_write,
 +    .endianness = DEVICE_NATIVE_ENDIAN,
 +    .impl.min_access_size = 1,
 +    .impl.max_access_size = 4,
@@ -2822,6 +3321,28 @@
 +            guest_fb[y * 128 + x] = (r << 11) | (g << 5) | b;
 +        }
 +    }
++}
++
++static void sl6801_lcd_blank(SL6801MachineState *s)
++{
++    DisplaySurface *srf = s->lcd_surface;
++    uint32_t *pixels;
++    uint16_t *guest_fb;
++    int stride;
++
++    if (!srf) {
++        return;
++    }
++    pixels = (uint32_t *)surface_data(srf);
++    stride = surface_stride(srf) / 4;
++    guest_fb = (uint16_t *)memory_region_get_ram_ptr(&s->fb);
++    for (int y = 0; y < 160; y++) {
++        for (int x = 0; x < 128; x++) {
++            pixels[y * stride + x] = 0;
++            guest_fb[y * 128 + x] = 0;
++        }
++    }
++    dpy_gfx_update(s->lcd_con, 0, 0, 128, 160);
 +}
 +
 +static void sl6801_lcd_gfx_update(void *opaque)
@@ -3950,10 +4471,11 @@
 +         * "everything ready" for this small window.  This is M2 bring-up
 +         * scaffolding, not a device model.
 +         */
-+        memory_region_init_io(&s->io_ones, NULL, &sl6801_ones_ops, s,
-+                              "sl6801.io_ones", 0x1000);
++        memset(s->clk_reg, 0, sizeof(s->clk_reg));
++        memory_region_init_io(&s->io_clk, NULL, &sl6801_clk_ops, s,
++                              "sl6801.io_clk", 0x1000);
 +        memory_region_add_subregion_overlap(system_memory, 0x40080000,
-+                                            &s->io_ones, 2);
++                                            &s->io_clk, 2);
 +
 +        memory_region_init_io(&s->io_timer, NULL, &sl6801_timer_ops, s,
 +                              "sl6801.io_timer", 0x1000);
@@ -3977,6 +4499,15 @@
 +                              "sl6801.io_spi", 0x1000);
 +        memory_region_add_subregion_overlap(system_memory, 0x40081000,
 +                                            &s->io_spi, 2);
++
++        /* GPIO ports at 0x40081000 (higher priority than the SPI stub).
++         * Opt-in: the same page is the bootloader SPI/LCD path. */
++        if (s->gpio_model) {
++            memory_region_init_io(&s->io_gpio, NULL, &sl6801_gpio_ops, s,
++                                  "sl6801.io_gpio", 0x1000);
++            memory_region_add_subregion_overlap(system_memory, 0x40081000,
++                                                &s->io_gpio, 3);
++        }
 +
 +        memory_region_init_io(&s->io_lcd, NULL, &sl6801_lcd_ops, s,
 +                              "sl6801.io_lcd", 0x1000);
@@ -4170,14 +4701,21 @@
 +     * the stock UI reaches its first flush.  The image is a synthetic
 +     * bring-up welcome screen; the real LCD model will replace it.
 +     */
++    sl6801_panel_config(s);
 +    s->lcd_con = graphic_console_init(DEVICE(armv7m), 0,
 +                                      &sl6801_lcd_gfx_ops, s);
 +    if (s->lcd_con) {
 +        s->lcd_surface = qemu_create_displaysurface(128, 160);
 +        if (s->lcd_surface) {
 +            dpy_gfx_replace_surface(s->lcd_con, s->lcd_surface);
-+            sl6801_lcd_welcome(s);
-+            dpy_gfx_update(s->lcd_con, 0, 0, 128, 160);
++            if (s->panel_welcome) {
++                sl6801_lcd_welcome(s);
++                dpy_gfx_update(s->lcd_con, 0, 0, 128, 160);
++            } else {
++                /* Match the hardware: the glass stays dark until the
++                 * guest releases reset and initializes the panel. */
++                sl6801_lcd_blank(s);
++            }
 +        }
 +    }
 +
@@ -4287,7 +4825,9 @@
 +                "use the GDB patch or start without -S\n");
 +    }
 +
++    qemu_register_reset(sl6801_clk_reset, s);
 +    qemu_register_reset(sl6801_cpld_reset, s);
++    qemu_register_reset(sl6801_lcd_reset, s);
 +}
 +
 +static char *sl6801_get_rom(Object *obj, Error **errp)
@@ -4950,6 +5490,197 @@
 +    sl6801_backlight_program(s, value > 0);
 +}
 +
++/* ------------------------------------------------------------------ */
++/* Panel protocol state (debug)                                        */
++/* ------------------------------------------------------------------ */
++
++static bool sl6801_get_panel_sleep(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->dcs_sleep;
++}
++
++static void sl6801_set_panel_sleep(Object *obj, bool value, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++
++    s->dcs_sleep = value;
++    s->dcs_dirty = true;
++}
++
++static bool sl6801_get_panel_display_on(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->dcs_display_on;
++}
++
++static void sl6801_set_panel_display_on(Object *obj, bool value, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++
++    s->dcs_display_on = value;
++    s->dcs_dirty = true;
++}
++
++static bool sl6801_get_panel_powered(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->dcs_powered;
++}
++
++static void sl6801_set_panel_powered(Object *obj, bool value, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++
++    s->dcs_powered = value;
++    s->dcs_dirty = true;
++}
++
++static bool sl6801_get_panel_visible(Object *obj, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++
++    return !s->dcs_sleep && s->dcs_display_on &&
++           (!s->panel_needs_power_cmd || s->dcs_powered) &&
++           s->backlight_on && s->backlight_level > 0;
++}
++
++static bool sl6801_get_panel_ramwr(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->dcs_ramwr;
++}
++
++static bool sl6801_get_panel_dma_order_ok(Object *obj, Error **errp)
++{
++    return !SMARTLINK_SL6801_MACHINE(obj)->panel_before_dma;
++}
++
++static bool sl6801_get_lcd_dma_configured(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->lcddma_configured;
++}
++
++static bool sl6801_get_lcd_dma_started(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->lcddma_started;
++}
++
++static bool sl6801_get_panel_trace(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->panel_trace;
++}
++
++static void sl6801_set_panel_ro_bool(Object *obj, bool value, Error **errp)
++{
++    (void)obj;
++    (void)value;
++}
++
++static void sl6801_set_panel_trace(Object *obj, bool value, Error **errp)
++{
++    SMARTLINK_SL6801_MACHINE(obj)->panel_trace = value;
++}
++
++static bool sl6801_get_panel_welcome(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->panel_welcome;
++}
++
++static void sl6801_set_panel_welcome(Object *obj, bool value, Error **errp)
++{
++    SMARTLINK_SL6801_MACHINE(obj)->panel_welcome = value;
++}
++
++static void sl6801_get_panel_u32(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++    uint32_t value;
++
++    if (!strcmp(name, "panel-power")) {
++        value = s->dcs_power;
++    } else if (!strcmp(name, "panel-last-command")) {
++        value = s->dcs_last_cmd;
++    } else if (!strcmp(name, "panel-command-count")) {
++        value = s->dcs_cmd_count;
++    } else if (!strcmp(name, "panel-dma-dropped")) {
++        value = s->panel_dma_dropped;
++    } else if (!strcmp(name, "panel-x0")) {
++        value = s->dcs_x0;
++    } else if (!strcmp(name, "panel-x1")) {
++        value = s->dcs_x1;
++    } else if (!strcmp(name, "panel-y0")) {
++        value = s->dcs_y0;
++    } else if (!strcmp(name, "panel-y1")) {
++        value = s->dcs_y1;
++    } else {
++        value = 0;
++    }
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void sl6801_set_panel_u32(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (!strcmp(name, "panel-power")) {
++        s->dcs_power = value & 0xff;
++        s->dcs_powered = (s->dcs_power & 1) != 0;
++        s->dcs_dirty = true;
++    } else if (!strcmp(name, "panel-x0")) {
++        s->dcs_x0 = value & 0xffff;
++        s->dcs_dirty = true;
++    } else if (!strcmp(name, "panel-x1")) {
++        s->dcs_x1 = value & 0xffff;
++        s->dcs_dirty = true;
++    } else if (!strcmp(name, "panel-y0")) {
++        s->dcs_y0 = value & 0xffff;
++        s->dcs_dirty = true;
++    } else if (!strcmp(name, "panel-y1")) {
++        s->dcs_y1 = value & 0xffff;
++        s->dcs_dirty = true;
++    }
++    /* last-command / command-count are read-only in practice. */
++}
++
++/* GPIO debug properties: output latch per port + write tracing. */
++static bool sl6801_get_gpio_model(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->gpio_model;
++}
++
++static void sl6801_set_gpio_model(Object *obj, bool value, Error **errp)
++{
++    SMARTLINK_SL6801_MACHINE(obj)->gpio_model = value;
++}
++
++static bool sl6801_get_gpio_trace(Object *obj, Error **errp)
++{
++    return SMARTLINK_SL6801_MACHINE(obj)->gpio_trace;
++}
++
++static void sl6801_set_gpio_trace(Object *obj, bool value, Error **errp)
++{
++    SMARTLINK_SL6801_MACHINE(obj)->gpio_trace = value;
++}
++
++static void sl6801_get_gpio_out(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    SL6801MachineState *s = SMARTLINK_SL6801_MACHINE(obj);
++    int port = 0;
++    uint32_t value;
++
++    (void)sscanf(name, "gpio-out%d", &port);
++    if (port < 0 || port > 3) {
++        port = 0;
++    }
++    value = s->gpio_out[port];
++    visit_type_uint32(v, name, &value, errp);
++}
++
 +static void sl6801_machine_class_init(ObjectClass *oc, void *data)
 +{
 +    MachineClass *mc = MACHINE_CLASS(oc);
@@ -5038,6 +5769,73 @@
 +    object_class_property_add(oc, "backlight-level", "uint32",
 +                              sl6801_get_backlight_level,
 +                              sl6801_set_backlight_level, NULL, NULL);
++    object_class_property_add_bool(oc, "panel-sleep",
++                                   sl6801_get_panel_sleep,
++                                   sl6801_set_panel_sleep);
++    object_class_property_add_bool(oc, "panel-display-on",
++                                   sl6801_get_panel_display_on,
++                                   sl6801_set_panel_display_on);
++    object_class_property_add_bool(oc, "panel-powered",
++                                   sl6801_get_panel_powered,
++                                   sl6801_set_panel_powered);
++    object_class_property_add_bool(oc, "panel-ramwr",
++                                   sl6801_get_panel_ramwr,
++                                   sl6801_set_panel_ro_bool);
++    object_class_property_add_bool(oc, "panel-dma-order-ok",
++                                   sl6801_get_panel_dma_order_ok,
++                                   sl6801_set_panel_ro_bool);
++    object_class_property_add_bool(oc, "lcd-dma-configured",
++                                   sl6801_get_lcd_dma_configured,
++                                   sl6801_set_panel_ro_bool);
++    object_class_property_add_bool(oc, "lcd-dma-started",
++                                   sl6801_get_lcd_dma_started,
++                                   sl6801_set_panel_ro_bool);
++    object_class_property_add(oc, "panel-dma-dropped", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add_bool(oc, "panel-visible",
++                                   sl6801_get_panel_visible,
++                                   sl6801_set_panel_ro_bool);
++    object_class_property_add_bool(oc, "panel-trace",
++                                   sl6801_get_panel_trace,
++                                   sl6801_set_panel_trace);
++    object_class_property_add_bool(oc, "panel-welcome",
++                                   sl6801_get_panel_welcome,
++                                   sl6801_set_panel_welcome);
++    object_class_property_add(oc, "panel-power", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-last-command", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-command-count", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-x0", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-x1", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-y0", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add(oc, "panel-y1", "uint32",
++                              sl6801_get_panel_u32,
++                              sl6801_set_panel_u32, NULL, NULL);
++    object_class_property_add_bool(oc, "gpio-model",
++                                   sl6801_get_gpio_model,
++                                   sl6801_set_gpio_model);
++    object_class_property_add_bool(oc, "gpio-trace",
++                                   sl6801_get_gpio_trace,
++                                   sl6801_set_gpio_trace);
++    for (int i = 0; i < 4; i++) {
++        char name[16];
++
++        snprintf(name, sizeof(name), "gpio-out%d", i);
++        object_class_property_add(oc, name, "uint32",
++                                  sl6801_get_gpio_out, NULL, NULL, NULL);
++    }
 +    object_class_property_add(oc, "touch-x", "uint32",
 +                              sl6801_get_touch_x, sl6801_set_touch_x,
 +                              NULL, NULL);
@@ -5520,7 +6318,7 @@
 +type_init(sl6801_audio_register_types);
 --- /dev/null	2026-11-30 02:18:03.217462576 +0500
 +++ b/hw/arm/smartlink_sd.c
-@@ -0,0 +1,1131 @@
+@@ -0,0 +1,1181 @@
 +/*
 + * SL6801 SD/MMC host controller + virtual SD card.
 + *
@@ -5544,6 +6342,7 @@
 +#include "qapi/error.h"
 +#include "qapi/qmp/qdict.h"
 +#include "qemu/module.h"
++#include "qemu/timer.h"
 +#include "qemu/log.h"
 +#include "sysemu/block-backend.h"
 +#include "sysemu/dma.h"
@@ -5697,7 +6496,19 @@
 +
 +    uint32_t erase_start;
 +    uint32_t erase_end;
++    uint32_t ready_at_ms;
 +};
++
++static uint32_t sd_init_delay_ms(void)
++{
++    static int delay = -1;
++
++    if (delay < 0) {
++        const char *v = getenv("SL6801_SD_INIT_MS");
++        delay = v ? atoi(v) : 0;
++    }
++    return (uint32_t)delay;
++}
 +
 +static bool sd_trace_enabled(void)
 +{
@@ -5705,6 +6516,16 @@
 +
 +    if (enabled < 0) {
 +        enabled = getenv("SL6801_SD_TRACE") != NULL;
++    }
++    return enabled;
++}
++
++static bool sd_clock_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0) {
++        enabled = getenv("SL6801_SD_CLOCK_OFF") == NULL;
 +    }
 +    return enabled;
 +}
@@ -6108,9 +6929,14 @@
 +{
 +    bool was_app = s->app_cmd;
 +
++    if (!sd_clock_enabled()) {
++        fprintf(stderr, "sd-proto: CMD%u arg=0x%08x ignored: card clock off\n",
++                cmd, arg);
++        return;
++    }
 +    if (sd_trace_enabled()) {
-+        fprintf(stderr, "sd-trace: CMD%u arg=0x%08x app=%d state=%u\n",
-+                cmd, arg, was_app, s->state);
++        fprintf(stderr, "sd-trace: CMD%u arg=0x%08x app=%d state=%u sel=%d\n",
++                cmd, arg, was_app, s->state, s->selected);
 +    }
 +    s->app_cmd = false;
 +    s->resp[0] = s->resp[1] = s->resp[2] = s->resp[3] = 0;
@@ -6133,6 +6959,14 @@
 +        break;
 +
 +    case 41:                        /* ACMD41, R3 */
++        if (!was_app) {
++            fprintf(stderr, "sd-proto: ACMD41 without preceding CMD55 (continuing)\n");
++        }
++        if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < s->ready_at_ms) {
++            s->resp[0] = 0x00FF8000u;   /* busy: card still powering up */
++            s->state = CARD_IDLE;
++            break;
++        }
 +        s->resp[0] = s->ocr;        /* bit31=1 ready (firmware quirk), bit30=1 SDHC */
 +        s->state = CARD_READY;
 +        break;
@@ -6157,6 +6991,8 @@
 +            s->selected = true;
 +            s->state = CARD_TRAN;
 +        } else {
++            fprintf(stderr, "sd-proto: CMD7 wrong RCA 0x%04x (card 0x%04x)\n",
++                    arg >> 16, s->rca);
 +            s->selected = false;
 +            s->state = CARD_STBY;
 +        }
@@ -6164,6 +7000,9 @@
 +        break;
 +
 +    case 16:                        /* SET_BLOCKLEN, R1 */
++        if (s->state != CARD_TRAN) {
++            fprintf(stderr, "sd-proto: CMD16 in state %u (need TRAN, continuing)\n", s->state);
++        }
 +        s->blksiz = arg;
 +        s->resp[0] = sd_r1_status(s);
 +        break;
@@ -6181,6 +7020,10 @@
 +
 +    case 17:                        /* READ_SINGLE_BLOCK, R1 */
 +    case 18:                        /* READ_MULTIPLE_BLOCK, R1 */
++        if (!s->selected || s->state != CARD_TRAN) {
++            fprintf(stderr, "sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
++                    cmd, s->state, s->selected);
++        }
 +        s->resp[0] = sd_r1_status(s);
 +        s->state = CARD_DATA;
 +        sd_start_read(s, cmd, arg);
@@ -6188,6 +7031,10 @@
 +
 +    case 24:                        /* WRITE_SINGLE_BLOCK, R1 */
 +    case 25:                        /* WRITE_MULTIPLE_BLOCK, R1 */
++        if (!s->selected || s->state != CARD_TRAN) {
++            fprintf(stderr, "sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
++                    cmd, s->state, s->selected);
++        }
 +        s->resp[0] = sd_r1_status(s);
 +        s->state = CARD_DATA;
 +        sd_start_write(s, cmd, arg);
@@ -6542,6 +7389,7 @@
 +     */
 +    s->ocr = 0xc0ff8000u;
 +    s->state = CARD_IDLE;
++    s->ready_at_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + sd_init_delay_ms();
 +    sd_build_cid(s->cid);
 +    sd_build_csd(s->csd, SD_IMAGE_LIMIT / SD_BLOCK_SIZE);
 +    memset(s->scr, 0, sizeof(s->scr));

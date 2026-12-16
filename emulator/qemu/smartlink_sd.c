@@ -21,6 +21,7 @@
 #include "qapi/error.h"
 #include "qapi/qmp/qdict.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qemu/log.h"
 #include "sysemu/block-backend.h"
 #include "sysemu/dma.h"
@@ -174,7 +175,19 @@ struct SL6801SDIOState {
 
     uint32_t erase_start;
     uint32_t erase_end;
+    uint32_t ready_at_ms;
 };
+
+static uint32_t sd_init_delay_ms(void)
+{
+    static int delay = -1;
+
+    if (delay < 0) {
+        const char *v = getenv("SL6801_SD_INIT_MS");
+        delay = v ? atoi(v) : 0;
+    }
+    return (uint32_t)delay;
+}
 
 static bool sd_trace_enabled(void)
 {
@@ -182,6 +195,16 @@ static bool sd_trace_enabled(void)
 
     if (enabled < 0) {
         enabled = getenv("SL6801_SD_TRACE") != NULL;
+    }
+    return enabled;
+}
+
+static bool sd_clock_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        enabled = getenv("SL6801_SD_CLOCK_OFF") == NULL;
     }
     return enabled;
 }
@@ -585,9 +608,14 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 {
     bool was_app = s->app_cmd;
 
+    if (!sd_clock_enabled()) {
+        fprintf(stderr, "sd-proto: CMD%u arg=0x%08x ignored: card clock off\n",
+                cmd, arg);
+        return;
+    }
     if (sd_trace_enabled()) {
-        fprintf(stderr, "sd-trace: CMD%u arg=0x%08x app=%d state=%u\n",
-                cmd, arg, was_app, s->state);
+        fprintf(stderr, "sd-trace: CMD%u arg=0x%08x app=%d state=%u sel=%d\n",
+                cmd, arg, was_app, s->state, s->selected);
     }
     s->app_cmd = false;
     s->resp[0] = s->resp[1] = s->resp[2] = s->resp[3] = 0;
@@ -610,6 +638,14 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
         break;
 
     case 41:                        /* ACMD41, R3 */
+        if (!was_app) {
+            fprintf(stderr, "sd-proto: ACMD41 without preceding CMD55 (continuing)\n");
+        }
+        if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < s->ready_at_ms) {
+            s->resp[0] = 0x00FF8000u;   /* busy: card still powering up */
+            s->state = CARD_IDLE;
+            break;
+        }
         s->resp[0] = s->ocr;        /* bit31=1 ready (firmware quirk), bit30=1 SDHC */
         s->state = CARD_READY;
         break;
@@ -634,6 +670,8 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
             s->selected = true;
             s->state = CARD_TRAN;
         } else {
+            fprintf(stderr, "sd-proto: CMD7 wrong RCA 0x%04x (card 0x%04x)\n",
+                    arg >> 16, s->rca);
             s->selected = false;
             s->state = CARD_STBY;
         }
@@ -641,6 +679,9 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
         break;
 
     case 16:                        /* SET_BLOCKLEN, R1 */
+        if (s->state != CARD_TRAN) {
+            fprintf(stderr, "sd-proto: CMD16 in state %u (need TRAN, continuing)\n", s->state);
+        }
         s->blksiz = arg;
         s->resp[0] = sd_r1_status(s);
         break;
@@ -658,6 +699,10 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 
     case 17:                        /* READ_SINGLE_BLOCK, R1 */
     case 18:                        /* READ_MULTIPLE_BLOCK, R1 */
+        if (!s->selected || s->state != CARD_TRAN) {
+            fprintf(stderr, "sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
+                    cmd, s->state, s->selected);
+        }
         s->resp[0] = sd_r1_status(s);
         s->state = CARD_DATA;
         sd_start_read(s, cmd, arg);
@@ -665,6 +710,10 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 
     case 24:                        /* WRITE_SINGLE_BLOCK, R1 */
     case 25:                        /* WRITE_MULTIPLE_BLOCK, R1 */
+        if (!s->selected || s->state != CARD_TRAN) {
+            fprintf(stderr, "sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
+                    cmd, s->state, s->selected);
+        }
         s->resp[0] = sd_r1_status(s);
         s->state = CARD_DATA;
         sd_start_write(s, cmd, arg);
@@ -1019,6 +1068,7 @@ static void sl6801_sdio_reset(DeviceState *dev)
      */
     s->ocr = 0xc0ff8000u;
     s->state = CARD_IDLE;
+    s->ready_at_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + sd_init_delay_ms();
     sd_build_cid(s->cid);
     sd_build_csd(s->csd, SD_IMAGE_LIMIT / SD_BLOCK_SIZE);
     memset(s->scr, 0, sizeof(s->scr));

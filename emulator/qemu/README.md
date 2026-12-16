@@ -7,9 +7,9 @@ The published branch lives in the fork
 branch `sl6801-machine` (based on tag `v8.2.2`).  The local
 `0001-smartlink-sl6801.patch` is generated from a pristine tree with
 `scripts/regen_qemu_patch.sh` and applies to that tag.
-The machine is a board skeleton: CPU, SRAM, flash/XIP alias, synthetic ROM,
-generic MMIO logging and a few ROM HLE entry points.  LCD, touch and the
-other devices come in later milestones.
+The machine models the SL6801 board used by the touch and keys-only
+players: CPU/SRAM, SPI NOR/XIP, panel and LCD DMA, touch, SD/MMC, audio,
+key ADC, CPLD/PMU, RTC, backlight and the clock-gate controller.
 
 ## What the machine provides
 
@@ -105,17 +105,16 @@ automatically.
 ## Limitations
 
 - The real mask ROM is available (`images/rom.bin`) and is overlaid at
-  `0x0..0x5C000`.  CPU reset from the real vector table still needs proper
-  RCC/GPIO/SPI/LCDC/flash models; the M2 runner uses the synthetic reset stub
-  for the `bootloader` profile.
+  `0x0..0x5C000`.  CPU reset uses the synthetic reset stub so the stock
+  bootloader runs with the real ROM APIs.
 - M1 fallback still uses synthetic ROM stubs and SRAM trampolines.
-- Devices are still scaffolding, not full models; see `../M2-RESULTS.md`.
-- The ST7735S panel model (`0x40095000`) replays the DCS stream
-  (CASET/RASET/RAMWR) into the 128x160 RGB565 window at `0x50000000` and
-  the display surface.  The stock UI currently only clears the panel to
-  black; the FIRM LVGL images are not blitted yet.  The panel's DMA read
-  path (`0x8155xx`) is not modelled.
-- The FIRM side is not patched; reaching `main_init` works with the M1 path.
+- Bluetooth and FM radio are not emulated; USB host, battery charging events
+  and some peripheral details remain partial.
+- The panel model tracks controller RAM, power/sleep/booster state and DCS
+  traffic, but gamma, `MADCTL` `MV/MX/MY` and exact panel timing are not
+  modelled.  Analog power-rail behavior is not modelled either.
+- Stock firmware is not modified on disk; the emulator applies volatile
+  in-RAM patches for the single-core model.
 
 ## Patch contents
 

@@ -22,14 +22,22 @@
 0x00000000  mask ROM (~0x5C000)
 0x00800000  SRAM window (code/data/heap/stack)
 0x00C00000  XIP flash window (2 MiB)
-0x40000000  system / clocks
+0x40000000  system / core id
+0x40001000  DMA controller (8 channels; channel 1 is the LCD path)
 0x40009000  audio codec / DMA
-0x40080000  I2C (touch)
-0x40081000  SPI (panel)
-0x40085000  CPLD / PMU / backlight
-0x40095000  LCD controller (DBI)
+0x40080000  clock controller, PLLs and clock gates (ACK 0x60..0x68, REQ 0x70..0x78)
+0x40081000  GPIO / SPI pins
+0x40084000  PWM (channel 3 = backlight)
+0x40085000  CPLD / PMU / RTC / backlight
+0x40089000  I2C master (CST726/CST816D touch)
+0x40095000  LCD controller (DBI) and DCS stream
 0x40096000  key ADC (10 channels)
 ```
+
+Clock gates use id 0..95: gate `0x21` is DMA/LCD-DMA, `0x44` PWM,
+`0x54` key ADC and `0x5C` LCDC.  A gate is active when its bit is set in
+both the REQ and ACK words; reads of a clock-gated peripheral return zero
+and writes are ignored while the gate is off.
 
 ## Buttons
 
