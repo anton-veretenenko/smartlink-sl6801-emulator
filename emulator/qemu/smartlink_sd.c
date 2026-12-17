@@ -15,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <stdarg.h>
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "hw/irq.h"
@@ -102,6 +103,7 @@ enum {
     CARD_STBY = 3,
     CARD_TRAN = 4,
     CARD_DATA = 5,
+    CARD_PRG = 7,
 };
 
 enum {
@@ -176,6 +178,7 @@ struct SL6801SDIOState {
     uint32_t erase_start;
     uint32_t erase_end;
     uint32_t ready_at_ms;
+    uint32_t write_busy_until_ms;
 };
 
 static uint32_t sd_init_delay_ms(void)
@@ -189,14 +192,77 @@ static uint32_t sd_init_delay_ms(void)
     return (uint32_t)delay;
 }
 
+static FILE *sd_trace_fp(void)
+{
+    static bool init;
+    static FILE *fp;
+
+    if (!init) {
+        const char *path = getenv("SL6801_SD_TRACE_FILE");
+        init = true;
+        if (path && *path) {
+            fp = fopen(path, "w");
+        }
+    }
+    return fp;
+}
+
 static bool sd_trace_enabled(void)
 {
     static int enabled = -1;
 
     if (enabled < 0) {
-        enabled = getenv("SL6801_SD_TRACE") != NULL;
+        enabled = getenv("SL6801_SD_TRACE") != NULL ||
+                  getenv("SL6801_SD_TRACE_FILE") != NULL;
     }
     return enabled;
+}
+
+static void sd_trace(const char *fmt, ...)
+{
+    va_list ap;
+    va_list ap_file;
+    FILE *fp = sd_trace_fp();
+
+    va_start(ap, fmt);
+    va_copy(ap_file, ap);
+    vfprintf(stderr, fmt, ap);
+    if (fp) {
+        vfprintf(fp, fmt, ap_file);
+        fflush(fp);
+    }
+    va_end(ap_file);
+    va_end(ap);
+}
+
+static bool sd_trace_data_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        enabled = getenv("SL6801_SD_TRACE_DATA") != NULL;
+    }
+    return enabled;
+}
+
+static void sd_trace_block(const char *op, uint32_t block,
+                           const uint8_t *buf)
+{
+    if (!sd_trace_enabled()) {
+        return;
+    }
+    if (sd_trace_data_enabled()) {
+        char hex[SD_BLOCK_SIZE * 2 + 1];
+        for (unsigned i = 0; i < SD_BLOCK_SIZE; i++) {
+            snprintf(hex + i * 2, 3, "%02x", buf[i]);
+        }
+        sd_trace("sd-data: %s blk=%u len=%u data=%s\n",
+                 op, block, SD_BLOCK_SIZE, hex);
+    } else {
+        sd_trace("sd-data: %s blk=%u len=%u head=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                 op, block, SD_BLOCK_SIZE, buf[0], buf[1], buf[2], buf[3],
+                 buf[4], buf[5], buf[6], buf[7]);
+    }
 }
 
 static bool sd_clock_enabled(void)
@@ -207,6 +273,30 @@ static bool sd_clock_enabled(void)
         enabled = getenv("SL6801_SD_CLOCK_OFF") == NULL;
     }
     return enabled;
+}
+
+static uint32_t sd_write_busy_ms(void)
+{
+    static int ms = -1;
+
+    if (ms < 0) {
+        const char *v = getenv("SL6801_SD_WRITE_BUSY_MS");
+        ms = v ? atoi(v) : 5;
+    }
+    return (uint32_t)ms;
+}
+
+static bool sd_card_busy(const SL6801SDIOState *s)
+{
+    return s->write_busy_until_ms &&
+           qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < s->write_busy_until_ms;
+}
+
+static void sd_mark_write_busy(SL6801SDIOState *s)
+{
+    uint32_t ms = sd_write_busy_ms();
+    s->write_busy_until_ms = ms ?
+        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms : 0;
 }
 
 static void sd_update_irq(SL6801SDIOState *s)
@@ -225,6 +315,7 @@ static void sd_update_irq(SL6801SDIOState *s)
                  s->idsts != 0 ||
                  (idmac_armed && (s->rintsts & RINT_IRQ_MASK) != 0));
 }
+
 
 /* ------------------------------------------------------------------ */
 /* Bit/CRC helpers                                                     */
@@ -358,6 +449,7 @@ static bool sd_read_block(SL6801SDIOState *s, uint32_t block, uint8_t *buf)
     if (blk_pread(s->blk, offset, SD_BLOCK_SIZE, buf, 0) < 0) {
         return false;
     }
+    sd_trace_block("R", block, buf);
     return true;
 }
 
@@ -377,6 +469,7 @@ static void sd_write_block(SL6801SDIOState *s, uint32_t block, const uint8_t *bu
         return;
     }
     blk_flush(s->blk);          /* GUI must see the change immediately */
+    sd_trace_block("W", block, buf);
 }
 
 /* ------------------------------------------------------------------ */
@@ -391,7 +484,15 @@ static uint32_t sd_block_number(SL6801SDIOState *s, uint32_t arg)
 
 static uint32_t sd_r1_status(SL6801SDIOState *s)
 {
-    uint32_t st = R1_READY | R1_STATE(s->state);
+    uint32_t st;
+
+    if (sd_card_busy(s)) {
+        /* Card is still programming the just-written block: no
+         * READY_FOR_DATA, state Programming (7). */
+        st = R1_STATE(CARD_PRG);
+    } else {
+        st = R1_READY | R1_STATE(s->state);
+    }
 
     if (s->app_cmd) {
         st |= R1_APP_CMD;
@@ -463,8 +564,8 @@ static bool sd_idmac_transfer(SL6801SDIOState *s, bool is_write)
     block = s->block_addr;
 
     if (sd_trace_enabled()) {
-        fprintf(stderr, "sd-trace: idmac %s bytcnt=%u desc=0x%x block=%u\n",
-                is_write ? "write" : "read", remaining, desc, block);
+        sd_trace("sd-trace: idmac %s bytcnt=%u desc=0x%x block=%u\n",
+                 is_write ? "write" : "read", remaining, desc, block);
     }
 
     while (remaining && guard++ < 1024) {
@@ -474,6 +575,11 @@ static bool sd_idmac_transfer(SL6801SDIOState *s, bool is_write)
         des1 = sd_idmac_rd32(s, desc + 4);
         des2 = sd_idmac_rd32(s, desc + 8);
         des3 = sd_idmac_rd32(s, desc + 12);
+        if (sd_trace_enabled()) {
+            sd_trace("sd-trace: idmac desc=0x%x des0=0x%08x des1=%u "
+                     "des2=0x%08x des3=0x%08x\n",
+                     desc, des0, des1, des2, des3);
+        }
 
         len = des1 ? des1 : remaining;
         if (len > remaining) {
@@ -529,15 +635,15 @@ out:
     s->multi_block = false;
     s->data_left = 0;
     s->rintsts |= RINT_DTO;
-    /*
-     * The FIRM's IDMAC write completion path waits for both DTO and the
-     * "auto command done" latch (RINTSTS bit 14) before it signals the
-     * FatFs disk object.  On real hardware both bits arrive in the same
-     * interrupt, so mirror that here; otherwise every CMD24 ends in
-     * "write err1(4)" and the filesystem mount fails.
-     */
     if (is_write) {
+        /* SD spec: after data + CRC status the card may hold DAT0 busy
+         * while programming; there is no mandatory "auto command done"
+         * interrupt for a single-block CMD24.  Model the busy window so
+         * CMD13 reports PRG/READY=0 until it expires.  Keep ACD as an
+         * optional vendor completion latch for the stock FIRM, but
+         * firmware must not require it (TEST 281 polls CMD13 instead). */
         s->rintsts |= RINT_ACD;
+        sd_mark_write_busy(s);
     }
     s->state = CARD_TRAN;
     sd_update_irq(s);
@@ -589,13 +695,12 @@ static void sd_start_write(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 static void sd_finish_xfer(SL6801SDIOState *s)
 {
     if (sd_trace_enabled()) {
-        fprintf(stderr, "sd-trace: finish dir=%d blk=%u multi=%d\n",
-                s->xfer_dir, s->block_addr, s->multi_block);
+        sd_trace("sd-trace: finish dir=%d blk=%u multi=%d\n",
+                 s->xfer_dir, s->block_addr, s->multi_block);
     }
     if (s->xfer_dir == XFER_WRITE) {
-        /* Paired with DTO for the FIRM's write-completion logic; see
-         * sd_idmac_transfer(). */
         s->rintsts |= RINT_ACD;
+        sd_mark_write_busy(s);
     }
     s->data_active = false;
     s->xfer_dir = XFER_NONE;
@@ -609,16 +714,28 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
     bool was_app = s->app_cmd;
 
     if (!sd_clock_enabled()) {
-        fprintf(stderr, "sd-proto: CMD%u arg=0x%08x ignored: card clock off\n",
-                cmd, arg);
+        sd_trace("sd-proto: CMD%u arg=0x%08x ignored: card clock off\n",
+                 cmd, arg);
         return;
     }
     if (sd_trace_enabled()) {
-        fprintf(stderr, "sd-trace: CMD%u arg=0x%08x app=%d state=%u sel=%d\n",
-                cmd, arg, was_app, s->state, s->selected);
+        sd_trace("sd-trace: CMD%u word=0x%08x arg=0x%08x app=%d state=%u sel=%d rintsts=0x%08x idsts=0x%08x\n",
+                 cmd, s->cmd, arg, was_app, s->state, s->selected,
+                 s->rintsts, s->idsts);
     }
     s->app_cmd = false;
     s->resp[0] = s->resp[1] = s->resp[2] = s->resp[3] = 0;
+
+    /* While the card is busy programming, only CMD13 (SEND_STATUS) and
+     * CMD12 (STOP_TRANSMISSION) are accepted; other commands time out. */
+    if (sd_card_busy(s) && cmd != 13 && cmd != 12 && cmd != 0) {
+        if (cmd == 24 || cmd == 25) {
+            s->rintsts |= RINT_TXDR;
+        }
+        s->rintsts |= RINT_RTO;
+        sd_complete_cmd(s, cmd);
+        return;
+    }
 
     switch (cmd) {
     case 0:                         /* GO_IDLE_STATE, R0 */
@@ -639,7 +756,7 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 
     case 41:                        /* ACMD41, R3 */
         if (!was_app) {
-            fprintf(stderr, "sd-proto: ACMD41 without preceding CMD55 (continuing)\n");
+            sd_trace("sd-proto: ACMD41 without preceding CMD55 (continuing)\n");
         }
         if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < s->ready_at_ms) {
             s->resp[0] = 0x00FF8000u;   /* busy: card still powering up */
@@ -670,8 +787,8 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
             s->selected = true;
             s->state = CARD_TRAN;
         } else {
-            fprintf(stderr, "sd-proto: CMD7 wrong RCA 0x%04x (card 0x%04x)\n",
-                    arg >> 16, s->rca);
+            sd_trace("sd-proto: CMD7 wrong RCA 0x%04x (card 0x%04x)\n",
+                     arg >> 16, s->rca);
             s->selected = false;
             s->state = CARD_STBY;
         }
@@ -680,7 +797,8 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
 
     case 16:                        /* SET_BLOCKLEN, R1 */
         if (s->state != CARD_TRAN) {
-            fprintf(stderr, "sd-proto: CMD16 in state %u (need TRAN, continuing)\n", s->state);
+            sd_trace("sd-proto: CMD16 in state %u (need TRAN, continuing)\n",
+                     s->state);
         }
         s->blksiz = arg;
         s->resp[0] = sd_r1_status(s);
@@ -700,8 +818,8 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
     case 17:                        /* READ_SINGLE_BLOCK, R1 */
     case 18:                        /* READ_MULTIPLE_BLOCK, R1 */
         if (!s->selected || s->state != CARD_TRAN) {
-            fprintf(stderr, "sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
-                    cmd, s->state, s->selected);
+            sd_trace("sd-proto: CMD%u state %u sel=%d (need TRAN, continuing)\n",
+                     cmd, s->state, s->selected);
         }
         s->resp[0] = sd_r1_status(s);
         s->state = CARD_DATA;
@@ -785,6 +903,12 @@ static void sd_handle_cmd(SL6801SDIOState *s, uint32_t cmd, uint32_t arg)
     }
 
     sd_complete_cmd(s, cmd);
+    if (sd_trace_enabled()) {
+        sd_trace("sd-resp: CMD%u idx=%u resp=[0x%08x 0x%08x 0x%08x 0x%08x] "
+                 "rintsts=0x%08x state=%u sel=%d\n",
+                 cmd, s->resp_index, s->resp[0], s->resp[1], s->resp[2],
+                 s->resp[3], s->rintsts, s->state, s->selected);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -839,11 +963,6 @@ static uint64_t sl6801_sdio_read(void *opaque, hwaddr offset, unsigned size)
     SL6801SDIOState *s = opaque;
     uint32_t value = 0;
 
-    if (sd_trace_enabled() && offset != SDIO_RINTSTS &&
-        offset != SDIO_STATUS && offset != SDIO_FIFO) {
-        fprintf(stderr, "sd-trace: rd 0x%" HWADDR_PRIx " size %u\n",
-                offset, size);
-    }
     switch (offset) {
     case SDIO_CTRL:      value = s->ctrl; break;
     case SDIO_CMD:       value = s->cmd & ~0x80000000u; break;
@@ -896,6 +1015,10 @@ static uint64_t sl6801_sdio_read(void *opaque, hwaddr offset, unsigned size)
                       offset);
         break;
     }
+    if (sd_trace_enabled() && offset != SDIO_FIFO) {
+        sd_trace("sd-trace: rd 0x%" HWADDR_PRIx " = 0x%08x size %u\n",
+                 offset, value, size);
+    }
     sd_update_irq(s);
     return value;
 }
@@ -906,9 +1029,9 @@ static void sl6801_sdio_write(void *opaque, hwaddr offset,
     SL6801SDIOState *s = opaque;
     uint32_t value = (uint32_t)value64;
 
-    if (sd_trace_enabled()) {
-        fprintf(stderr, "sd-trace: wr 0x%" HWADDR_PRIx " = 0x%08x size %u\n",
-                offset, value, size);
+    if (sd_trace_enabled() && offset != SDIO_FIFO) {
+        sd_trace("sd-trace: wr 0x%" HWADDR_PRIx " = 0x%08x size %u\n",
+                 offset, value, size);
     }
     switch (offset) {
     case SDIO_CTRL:
@@ -1069,6 +1192,7 @@ static void sl6801_sdio_reset(DeviceState *dev)
     s->ocr = 0xc0ff8000u;
     s->state = CARD_IDLE;
     s->ready_at_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + sd_init_delay_ms();
+    s->write_busy_until_ms = 0;
     sd_build_cid(s->cid);
     sd_build_csd(s->csd, SD_IMAGE_LIMIT / SD_BLOCK_SIZE);
     memset(s->scr, 0, sizeof(s->scr));

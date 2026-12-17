@@ -1,3 +1,28 @@
+## 0.75.0 — 2026-12-17
+
+SD protocol tracing and card-busy write modeling.
+
+### Added
+
+- SD protocol trace output can be written to a file with
+  `SL6801_SD_TRACE_FILE=<path>` (enables tracing by itself).  Register reads
+  include their values, commands include the full CMD word with
+  `RINTSTS`/`IDSTS`, responses include `RESP0..3`, IDMAC descriptors show
+  `des0..des3`, and block reads/writes log `sd-data:` headers
+  (`SL6801_SD_TRACE_DATA=1` adds the full 512-byte hex dump).
+- The SD model now models the card write busy/programming window
+  (`SL6801_SD_WRITE_BUSY_MS`, default 5 ms): `CMD13` reports state
+  Programming (7) with `READY_FOR_DATA=0` while busy, then TRAN/READY; other
+  commands during busy time out with `RTO`.  `ACD` is kept as an optional
+  legacy latch for stock firmware compatibility.
+
+### Fixed
+
+- SD writes no longer look complete as soon as `DTO` is raised while the card
+  is still busy programming.  Firmware and emulator now follow the SD busy /
+  `CMD13` `READY_FOR_DATA` model; the write/readback/CRC test passes on
+  FAT32, FAT16 and exFAT without depending on optional `ACD`.
+
 ## 0.74.0 — 2026-12-16
 
 Clock gates now actually gate modeled peripherals.

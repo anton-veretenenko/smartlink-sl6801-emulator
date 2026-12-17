@@ -121,6 +121,10 @@ automatically.
 `0001-smartlink-sl6801.patch` adds:
 
 - `hw/arm/smartlink_sl6801.c` — the machine;
+- `hw/arm/smartlink_audio.c` — audio codec/DAC model;
+- `hw/arm/smartlink_sd.c` — SD/MMC host + virtual card (PIO/IDMAC, card busy
+  window, CMD13/READY_FOR_DATA, optional trace with `SL6801_SD_TRACE_FILE` /
+  `SL6801_SD_TRACE_DATA`);
 - a `CONFIG_SMARTLINK_SL6801` entry in `hw/arm/Kconfig`;
 - a build rule in `hw/arm/meson.build`;
 - `CONFIG_SMARTLINK_SL6801=y` in `configs/devices/arm-softmmu/default.mak`.
