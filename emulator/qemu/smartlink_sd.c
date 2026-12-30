@@ -86,6 +86,12 @@ enum {
  */
 #define RINT_IRQ_MASK (~0x7u)
 
+/* SDIO_CMD bit 21 (DWC msdh UPD_CLK): update clock registers only.  It has
+ * the start bit set but must NOT be decoded as card command 0 (GO_IDLE),
+ * which would deselect the card and drop it out of TRAN during the stock
+ * T90026 playback / directory scan. */
+#define SDIO_CMD_UPD_CLK (1u << 21)
+
 /* STATUS bits (proven by ROM 0x4602/0x4610: bit2 = FIFO empty, bit3 = FIFO full). */
 #define STAT_FIFO_RX_EMPTY (1u << 2)
 #define STAT_FIFO_TX_FULL  (1u << 3)
@@ -1043,7 +1049,7 @@ static void sl6801_sdio_write(void *opaque, hwaddr offset,
          * Apply the reset side effects and report the bits as cleared.
          */
         if (value & 0x4u) {
-            /* controller/DMA reset: drop any in-flight data phase */
+            /* DMA/data-path reset: drop any in-flight data phase. */
             s->xfer_dir = XFER_NONE;
             s->data_active = false;
             s->multi_block = false;
@@ -1058,11 +1064,28 @@ static void sl6801_sdio_write(void *opaque, hwaddr offset,
             s->fifo_pos = 0;
             s->block_fill = 0;
         }
+        if (value & 0x1u) {
+            /* Controller reset: also reset the IDMAC engine.  The stock
+             * HAL_sd_disk_init re-runs with CTRL |= 7 when switching to
+             * 1-bit raw card-reader mode; if BMOD.DE/IDINTEN stay armed
+             * the still-installed FIRM IRQ 44 handler consumes RXDR in a
+             * loop while the polling init waits for CMD51 data. */
+            s->idsts = 0;
+            s->idinten = 0;
+            s->bmod = 0;
+            s->dbaddr = 0;
+            s->rintsts = 0;
+        }
         s->ctrl = value & ~0x7u;
         break;
     case SDIO_CMD:
         s->cmd = value & ~0x80000000u;
         if (value & 0x80000000u) {
+            if (value & SDIO_CMD_UPD_CLK) {
+                /* UPD_CLK: only latch the new clock divider/clock state;
+                 * do not send a card command (cmd field is 0 here). */
+                break;
+            }
             /* ARG was written before CMD; start the command. */
             sd_handle_cmd(s, value & 0x3f, s->arg);
         }
@@ -1086,7 +1109,9 @@ static void sl6801_sdio_write(void *opaque, hwaddr offset,
         s->xferctrl = value;
         break;
     case SDIO_RINTSTS:
-        /* Write-1-to-clear. */
+        /* Write-1-to-clear.  RXDR/TXDR are level-like FIFO indicators:
+         * while unread data remains in the FIFO the latch re-asserts, so
+         * the PIO init loop can clear and re-read it for every word. */
         s->rintsts &= ~value;
         sd_data_kick(s);
         break;

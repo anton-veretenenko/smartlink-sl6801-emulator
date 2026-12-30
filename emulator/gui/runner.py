@@ -81,6 +81,18 @@ def _read_version() -> str:
 APP_VERSION = _read_version()
 
 QEMU_VERSION = os.environ.get("QEMU_VERSION", "8.2.2")
+# Fixed instruction-rate limit for the emulated Cortex-M4 cores.  The
+# stock T90026 runs its core at 192 MHz (384 MHz core PLL / 2).  QEMU is
+# normally unthrottled, so FreeRTOS tick-based load percentages are far too
+# low.  With -icount freq=... each guest instruction advances virtual time
+# by 1/freq s; align=on,sleep=off paces that virtual clock to wall time.
+# QEMU's icount counts instructions, not cycles: a typical Cortex-M4 mix
+# averages ~1.5 cycles per instruction, so 192 MHz / 1.5 gives the same
+# ~128 MIPS instruction budget as the real core.  Override either value
+# with SL6801_CPU_FREQ_HZ / SL6801_CPU_CPI; FREQ=0 disables the limiter.
+CPU_FREQ_HZ = int(os.environ.get("SL6801_CPU_FREQ_HZ", "192000000") or "0")
+CPU_CPI = float(os.environ.get("SL6801_CPU_CPI", "1.5") or "1.5")
+CPU_ICOUNT_HZ = int(CPU_FREQ_HZ / CPU_CPI) if CPU_FREQ_HZ > 0 and CPU_CPI > 0 else 0
 QEMU = Path(
     os.environ.get(
         "QEMU",
@@ -123,6 +135,7 @@ TOUCH_GESTURE_TAP = 0x0C
 GDB_PORT_BASE = int(os.environ.get("GUI_GDB_PORT", "12500"))
 HTTP_PORT_BASE = int(os.environ.get("GUI_HTTP_PORT", "8765"))
 AUDIO_PORT_BASE = int(os.environ.get("GUI_AUDIO_PORT", "18600"))
+USB_PORT_BASE = int(os.environ.get("GUI_USB_PORT", "18620"))
 
 # ViewTask is patched inside QEMU by default (machine property
 # viewtask-local=on); no external arm-none-eabi-gdb is started.  Set
@@ -175,6 +188,20 @@ KADC_KEY_ONLY_KEYS = {
     "menu": KADC_KEY_ONLY_EXIT,
 }
 KEY_ONLY_SELECT_HOLD_S = 0.12
+
+# T90026 no-touch stock: four-way navigation.  KADC up/down: raw 0x0600 ->
+# keycode 0x25 (Up), raw 0x0020 -> 0x45 (Down).  The shared GPIO3.12 pin
+# carries Left (active-high 0x42) and Right (active-low 0x43) keys; the stock
+# key_io driver switches this pin's pull mode (0xB/0x5) before each read.
+T90026_KADC_KEYS = {
+    "up": 0x0600,
+    "down": 0x0020,
+    "vol_up": 0x0600,
+    "vol_down": 0x0020,
+}
+T90026_GPIO_BIT = 1 << 12       # GPIO port 3, pin 12 (port+0x10 input)
+T90026_GPIO_LEFT = T90026_GPIO_BIT   # active-high keycode 0x42
+T90026_GPIO_RIGHT = 0                 # active-low keycode 0x43
 
 # Firmware volume (docs/audio.md §9.1).  The manager is the source of truth
 # for the keys; the player object byte is what the DSP actually scales.
@@ -470,6 +497,7 @@ class Emulator:
         self._touch_auto_active = False
         self.audio: AudioEngine | None = None
         self.audio_port = 0
+        self.usb_port = 0
         self.sd_attached = False
         self.audio_qom_path = ""
         self.fw = self._firmware_info()
@@ -705,6 +733,9 @@ class Emulator:
         if self.bank004_path.is_file():
             machine += f",bank004={self.bank004_path}"
         machine += ",viewtask-local=" + ("off" if GDB_PATCH_FALLBACK else "on")
+        machine += ",usb-host-chardev=usbhost0"
+        if self._stock_variant() == "t90026":
+            machine += ",gpio-model=on"
         sd_image = self.sd_image_path()
         with self.lock:
             self.sd_attached = sd_image is not None
@@ -767,11 +798,24 @@ class Emulator:
                     "-device",
                     "sl6801-audio,chardev=audio0,id=snd0",
                 ]
+            self.usb_port = next_free_port(USB_PORT_BASE)
+            usb_args = [
+                "-chardev",
+                f"socket,id=usbhost0,host=127.0.0.1,port={self.usb_port},server=on,wait=off",
+            ]
 
+            cpu_limit_args: list[str] = []
+            if CPU_ICOUNT_HZ > 0:
+                cpu_limit_args = [
+                    "-icount",
+                    f"freq={CPU_ICOUNT_HZ},align=on,sleep=off",
+                ]
             qemu_cmd = [
                 str(QEMU),
                 *self._machine_args(),
                 *audio_args,
+                *usb_args,
+                *cpu_limit_args,
                 "-display",
                 "none",
                 "-serial",
@@ -801,7 +845,10 @@ class Emulator:
                 self.log(
                     "QEMU",
                     f"booting, ViewTask patch in QEMU, "
-                    f"qmp={Path(self.qmp_path).name}",
+                    f"qmp={Path(self.qmp_path).name}"
+                    + (f", CPU {CPU_FREQ_HZ // 1000000} MHz @ CPI {CPU_CPI:g}"
+                       f" ({CPU_ICOUNT_HZ // 1000000} MIPS)"
+                       if CPU_ICOUNT_HZ > 0 else ", CPU unthrottled"),
                 )
             log_path = RUN_DIR / "qemu.log"
             self.qemu_log_path = log_path
@@ -934,22 +981,36 @@ class Emulator:
                 time.sleep(0.05)
         raise RuntimeError(f"GDB port {self.gdb_port} is not listening: {last}")
 
-    def _is_key_only_firmware(self) -> bool:
-        """True for the stock keys-only build (GC9106, no touchscreen).
+    def _stock_variant(self) -> str:
+        """Identify the player profile from the flash partition table.
 
-        Its FIRM partition is 0x194DE8 bytes (CRC 0x6202); the touch build is
-        0x1950A0 (CRC 0x7636).  The flag selects the KADC key map and makes
-        SELECT a short POWER press.
+        The FIRM partition size is stable across stock and port builds based
+        on the same dump: 0x1950A0 touch, 0x194DE8 T90158 no-touch, 0x192B18
+        T90026 no-touch.
         """
         try:
             with open(self.flash_path, "rb") as fh:
-                head = fh.read(0x200000)
+                head = fh.read(0xD020)
         except OSError:
-            return False
-        if len(head) < 0x1FC000 or head[0xD010:0xD014] != b"FIRM":
-            return False
+            return "other"
+        if len(head) < 0xD01C or head[0xD010:0xD014] != b"FIRM":
+            return "other"
         size = int.from_bytes(head[0xD018:0xD01C], "little")
-        return size == 0x194DE8
+        if size == 0x1950A0:
+            return "touch"
+        if size == 0x194DE8:
+            return "t90158"
+        if size == 0x192B18:
+            return "t90026"
+        return "other"
+
+    def _is_key_only_firmware(self) -> bool:
+        """True for a stock GC9106 no-touch player (T90158 or T90026)."""
+        return self._stock_variant() in ("t90158", "t90026")
+
+    def _is_t90026_firmware(self) -> bool:
+        """True for the T90026 no-touch player (KADC + GPIO3.12 keys)."""
+        return self._stock_variant() == "t90026"
 
     def _is_custom_firmware(self) -> bool:
         """True when the flash image is our own build, not the stock dump.
@@ -981,11 +1042,11 @@ class Emulator:
         """Wait until the machine logs that the in-QEMU patch was applied.
 
         No GPIO/debug port is involved: QEMU writes
-        ``VIEWTASK patched (qemu-side)`` to its stderr (qemu.log) from the
-        internal breakpoint callback.
+        ``VIEWTASK patched (qemu-side, <profile>)`` to its stderr
+        (qemu.log) from the internal breakpoint callback.
         """
         log_path = self.qemu_log_path or (RUN_DIR / "qemu.log")
-        marker = "VIEWTASK patched (qemu-side)"
+        marker = "VIEWTASK patched (qemu-side"
         deadline = time.monotonic() + timeout
         text = ""
         while time.monotonic() < deadline:
@@ -1540,6 +1601,7 @@ class Emulator:
                 ("pmu-battery-code", int(self.switches.get("battery", 85) or 0)),
                 ("pmu-vbus", bool(self.switches.get("charging", True))),
                 ("jack-present", bool(self.switches.get("headphones", False))),
+                ("usb-host", bool(self.switches.get("usb_host", False))),
             )
         applied = []
         for prop, value in values:
@@ -1635,6 +1697,8 @@ class Emulator:
 
     def firmware_volume_manager(self) -> int | None:
         """Current main-context firmware volume (0..100), or None."""
+        if self._is_t90026_firmware():
+            return None
         try:
             raw = self.debug_mem_read(
                 FW_VOLUME_MANAGER + FW_VOLUME_MANAGER_OFFSET, 4
@@ -1652,6 +1716,8 @@ class Emulator:
         see the firmware VOL keys.  Read guest RAM directly instead: this is
         the same byte ``FUN_00d17054`` uses for the DSP gain.
         """
+        if self._is_t90026_firmware():
+            return None
         span = FW_AUDIO_PATH_PTR - FW_VOLUME_MANAGER + 4
         try:
             blob = self.debug_mem_read(FW_VOLUME_MANAGER, span)
@@ -1724,6 +1790,8 @@ class Emulator:
         """Firmware volume when guest RAM is readable, else the GUI value."""
         with self.lock:
             fallback = int(self.switches.get("volume", 70) or 0)
+        if self._is_t90026_firmware():
+            return max(0, min(100, fallback))
         value = self.firmware_volume_state()
         if value is None:
             try:
@@ -1802,6 +1870,88 @@ class Emulator:
                 os.unlink(path)
             except OSError:
                 pass
+
+    # -- SRAM ownership / conflict instrumentation ----------------------
+
+    def _sram_qmp(self, command: str, arguments: dict | None = None) -> dict:
+        qmp = self.qmp
+        if qmp is None:
+            raise RuntimeError("QEMU is not running")
+        return qmp.execute(command, arguments or {})
+
+    def sram_region_add(self, name: str, addr: int, size: int,
+                        policy: str = "watch") -> dict:
+        """Declare a named SRAM range.
+
+        ``policy`` is ``watch``/``allow`` (track writes, never conflict) or
+        ``guard`` (track and record a conflict on every overlapping write).
+        """
+        reply = self._sram_qmp("sl6801-sram-region-add", {
+            "name": str(name),
+            "addr": int(addr),
+            "size": int(size),
+            "policy": str(policy),
+        })
+        return reply.get("region", reply)
+
+    def sram_region_set_policy(self, name: str, policy: str) -> dict:
+        """Change an existing region's policy (e.g. watch -> guard)."""
+        reply = self._sram_qmp("sl6801-sram-region-set", {
+            "name": str(name),
+            "policy": str(policy),
+        })
+        return reply.get("region", reply)
+
+    def sram_region_remove(self, name: str) -> dict:
+        """Remove a declared SRAM region (unmaps the overlay when empty)."""
+        return self._sram_qmp("sl6801-sram-region-remove", {"name": str(name)})
+
+    def sram_regions(self) -> list[dict]:
+        """Return all declared SRAM regions with counters/last writer."""
+        reply = self._sram_qmp("sl6801-sram-list")
+        return list(reply.get("regions", []))
+
+    def sram_status(self) -> dict:
+        """Return global SRAM instrumentation counters and ring status."""
+        reply = self._sram_qmp("sl6801-sram-list")
+        return dict(reply.get("status", {}))
+
+    def sram_conflicts(self) -> list[dict]:
+        """Return the bounded ring of guard-region conflicts (oldest first)."""
+        reply = self._sram_qmp("sl6801-sram-conflicts")
+        return list(reply.get("conflicts", []))
+
+    def sram_writes(self, region: str | None = None,
+                    limit: int = 0) -> list[dict]:
+        """Return recent instrumented SRAM writes (requires trace enabled)."""
+        args: dict = {}
+        if region:
+            args["region"] = str(region)
+        if limit and int(limit) > 0:
+            args["limit"] = int(limit)
+        reply = self._sram_qmp("sl6801-sram-writes", args)
+        return list(reply.get("writes", []))
+
+    def sram_clear(self, what: str = "all") -> dict:
+        """Clear SRAM state: conflicts/writes/stats/regions/all."""
+        return self._sram_qmp("sl6801-sram-clear", {"what": str(what)})
+
+    def sram_config(self, trace: bool | None = None,
+                    conflict_stop: bool | None = None) -> dict:
+        """Enable/disable write-ring tracing and stop-at-first-conflict."""
+        args: dict = {}
+        if trace is not None:
+            args["trace"] = bool(trace)
+        if conflict_stop is not None:
+            args["conflict_stop"] = bool(conflict_stop)
+        reply = self._sram_qmp("sl6801-sram-config", args)
+        return dict(reply.get("status", {}))
+
+    def sram_set_trace(self, enabled: bool) -> dict:
+        return self.sram_config(trace=bool(enabled))
+
+    def sram_set_conflict_stop(self, enabled: bool) -> dict:
+        return self.sram_config(conflict_stop=bool(enabled))
 
     def _set_power_switch(self, on: bool, note: str = "") -> bool:
         """Update the simulated DEVICE POWER rail and persist it.
@@ -1931,6 +2081,27 @@ class Emulator:
                 else:
                     self._power_release()
                 injected = True
+            elif self._is_t90026_firmware() and key in ("left", "right"):
+                if action in ("down", "press"):
+                    self._t90026_gpio_set(key)
+                else:
+                    self._t90026_gpio_release(key)
+                injected = True
+                if action == "press":
+                    threading.Timer(
+                        KADC_KEY_HOLD_S,
+                        lambda k=key: self._t90026_gpio_release(k),
+                    ).start()
+            elif self._is_t90026_firmware() and key in T90026_KADC_KEYS:
+                idle = self._kadc_idle()
+                raw = T90026_KADC_KEYS[key] if action in ("down", "press") else idle
+                self._qom_set("kadc-raw-ch1", raw)
+                injected = True
+                if action == "press":
+                    threading.Timer(
+                        KADC_KEY_HOLD_S,
+                        lambda k=key, i=idle: self._key_release(k, i),
+                    ).start()
             elif self._is_key_only_firmware() and key in KADC_KEY_ONLY_KEYS:
                 idle = self._kadc_idle()
                 raw = (
@@ -2044,6 +2215,20 @@ class Emulator:
     def _key_release(self, key: str, raw: int) -> None:
         try:
             self._qom_set("kadc-raw-ch1", raw)
+        except (RuntimeError, QmpError):
+            return
+        with self.lock:
+            self.pressed_keys.discard(key)
+
+    def _t90026_gpio_set(self, key: str) -> None:
+        value = T90026_GPIO_LEFT if key == "left" else T90026_GPIO_RIGHT
+        self._qom_set("gpio-in-value3", value)
+        self._qom_set("gpio-in-mask3", T90026_GPIO_BIT)
+
+    def _t90026_gpio_release(self, key: str) -> None:
+        try:
+            self._qom_set("gpio-in-mask3", 0)
+            self._qom_set("gpio-in-value3", 0)
         except (RuntimeError, QmpError):
             return
         with self.lock:

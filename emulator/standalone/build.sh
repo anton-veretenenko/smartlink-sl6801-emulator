@@ -74,7 +74,7 @@ if [ "$BUNDLE_DUMPS" = "1" ]; then
     )
 fi
 
-for mod in charging battery rtc headphones backlight volume audio; do
+for mod in charging battery rtc headphones backlight volume audio usb_host; do
     PYI_ARGS+=(--hidden-import "hw.$mod")
 done
 
@@ -96,7 +96,12 @@ if [ -x "$PORTABLE/bin/qemu-system-arm" ] && [ -d "$PORTABLE/lib" ]; then
     if LD_LIBRARY_PATH="$PORTABLE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$PORTABLE/bin/qemu-system-arm" -M smartlink-sl6801,help 2>/dev/null \
         | grep -q 'viewtask-local='; then
-        PORTABLE_OK=1
+        if grep -aq 'shift and freq are mutually exclusive' \
+                "$PORTABLE/bin/qemu-system-arm"; then
+            PORTABLE_OK=1
+        else
+            echo "[standalone] portable QEMU is stale (no -icount freq); using in-tree build" >&2
+        fi
     else
         echo "[standalone] portable QEMU is stale (no viewtask-local); using in-tree build" >&2
     fi

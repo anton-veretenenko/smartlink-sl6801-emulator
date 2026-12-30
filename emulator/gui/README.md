@@ -149,33 +149,37 @@ the `.webm` with an EBML header opens.
 
 ---
 
-## What is still a placeholder / TODO HW
+## Hardware switches: QOM-backed and state-only
 
-All hardware switches in v1 **do not write to the device model** — they are
-honestly marked `TODO HW` in the UI:
+Most hardware-bay switches now have a Python module under `hw/` that talks
+to the device model via QOM (see `hw/README.md`).  State-only controls are
+marked `TODO HW` in the UI.
 
-| Switch | State | What is needed for a real effect |
+| Switch | State | Effect |
 |---|---|---|
-| Charging / VBUS | backend | writing the VBUS bit in the CPLD PMU (`+0x98`/`+0x110`) |
-| Battery level | backend | writing PMU `0x2E` / updating the battery callback |
-| Backlight | backend | **implemented:** PWM3 `0x40084080+4`; QOM `backlight-on`/`backlight-level` (see `docs/backlight.md`) |
-| Headphones | backend | jack detect event (CPLD/EXTI + auxiliary ADC) |
-| Touch injection | backend | CST816D injection (coordinates/tap/swipe) |
-| RTC date/time | backend | spoofing the CPLD time `0x40085000+4/+8` |
-| USB host | backend | USB controller emulation (currently a placeholder) |
-| SD card | backend | the UI panel is ready; a FAT32 image and `/api/sd*` (backend) are needed |
-| Device power | backend + POWER key wake | there are no rail/brown-out QOM properties; `POWER` while OFF returns `power=ON`, persist and PMU press/release |
+| Charging / VBUS | implemented | QOM `pmu-vbus` (CPLD PMU VBUS bit) |
+| Battery level | implemented | QOM `pmu-battery-code` (PMU `0x2E`) |
+| Backlight | implemented | QOM `backlight-on` / `backlight-level` (PWM3) |
+| Headphones | implemented | QOM `jack-present` plus jack event injection |
+| Touch injection | implemented | QOM touch coordinates/gesture and `/api/touch` |
+| RTC date/time | implemented | QOM `rtc-override` / `rtc-epoch`; clearing returns to the host clock |
+| USB host | implemented | `hw/usb_host.py` → QOM `usb-host`; the emulated PC host sends SOF, enumerates the device and exposes the MSC BOT/SCSI chardev `usbhost0` (`GUI_USB_PORT`, default 18620) |
+| SD card | implemented | FAT32 image, hot attach/eject and `/api/sd*` endpoints |
+| Device power | state-only + POWER key wake | there is no rail/brown-out QOM property; `POWER` while OFF returns `power=ON`, persists state and injects PMU press/release |
 
 **Buttons:** `POST /api/key` really injects POWER, ←/→ (PREV/NEXT),
 OK and VOL+/−. POWER goes through the PMU `0x31` (`power-button`), the rest
 through KADC channel 1 (`kadc-raw-ch1`): ← = `0x0700` → keycode `0x42`,
 →/OK = `0x0020` → `0x43`, VOL+ = `0x0200` → `0x20`,
 VOL− = `0x0300` → `0x36`; release — `0x0F00` with an SD card inserted
-(card-detect), otherwise `0x0FFF`. Up/Down/Menu/Back/Reset are only
-logged for now. Details and the HMP check — `emulator/docs/adc.md`.
-
-The firmware still takes the time from the host RTC (`-rtc clock=host,base=localtime`);
-overriding the RTC from the UI is state/display only.
+(card-detect), otherwise `0x0FFF`.  For the no-touch T90158 profile a
+separate ladder is used; for T90026 `up/vol_up` is `0x0600` (`0x25`),
+`down/vol_down` is `0x0020` (`0x45`), `left`/`right` are driven through
+GPIO3.12 (`gpio-in-mask3`/`gpio-in-value3`: active-high `0x42` /
+active-low `0x43`) and OK is a short POWER press.  The variant is selected
+by FIRM size (`0x1950A0`, `0x194DE8`, `0x192B18`).  Up/Down/Menu/Back/Reset
+depend on the active profile; see `docs/adc.md` and
+`docs/input-audio-map.md` in the development tree.
 
 ---
 

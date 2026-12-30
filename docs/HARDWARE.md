@@ -25,6 +25,9 @@
 0x40000000  system / core id
 0x40001000  DMA controller (8 channels; channel 1 is the LCD path)
 0x40009000  audio codec / DMA
+0x40010000  Bluetooth RF register banks (0x40010000 / 0x40011000)
+0x40020000  Bluetooth baseband control and channel RAM (0x40030000)
+0x40040000  USB 2.0 full-speed device controller (MUSB-style)
 0x40080000  clock controller, PLLs and clock gates (ACK 0x60..0x68, REQ 0x70..0x78)
 0x40081000  GPIO / SPI pins
 0x40084000  PWM (channel 3 = backlight)

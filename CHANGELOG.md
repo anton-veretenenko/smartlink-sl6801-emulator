@@ -1,3 +1,425 @@
+## 0.82.4 — 2026-12-26
+
+### Fixed
+
+- QEMU SL6801 now routes the Bluetooth baseband IRQ26 line to both cores'
+  NVICs (`bt_irq2`), so a firmware whose BT stack runs on CPU1/context 2
+  takes IRQ26 after enabling it in the CPU1 NVIC while stock CPU0 paths
+  stay unchanged (each core only sees interrupts enabled in its own NVIC).
+- The bt-hle bridge advertises its presence to dual-core firmware through a
+  two-word marker at `0x00878FF0` (`0x484C4531` / `0xB7B3BACE`); a CPU1 BT
+  stack uses it to route HCI/ACL/poll seams through a CPU0 helper task
+  while QEMU breakpoints remain on CPU0.
+
+### Verified
+
+- `port/firmware/tools/test_bt_scan.py`, `test_bt_pair.py`,
+  `test_bt_reconnect.py`, `test_bt_ui.py` PASS with firmware 0.61.0
+  (BT stack on CPU1).
+- `test_memory_ui.py`, `test_mp3.py --bt-on`, `test_mp3.py --tools-first`,
+  `test_deep_sleep.py` PASS with the same image.
+
+## 0.82.3 — 2026-12-25
+
+### Fixed
+
+- QEMU SL6801 vector fetch model now reproduces the hardware **VTOR OR
+  erratum**: `SL6801` computes the exception-vector address as
+  `VTOR | (4 * exception_number)` instead of adding the offset.
+  Architecturally (Cortex-M4F) only bits `[6:0]` of VTOR are reserved for
+  128-byte alignment; this SoC additionally aliases vectors whose offset
+  shares bit 7 or bit 8 with VTOR.  With a table at `0xC11380` (bit 8 set),
+  DMA2 IRQ62 (`offset 0x138`) is fetched from the PendSV slot (`0x38`) and
+  MP3 playback hangs at `0:00` while UI/SysTick still work.  The model is
+  enabled by ARMv7M/ARMCPU property `v7m-vtor-or` (default off; on for
+  `smartlink-sl6801`).  Regression test: `emulator/tests/vtor_or_test.py`;
+  details in `emulator/docs/vtor-or-erratum.md`.
+
+### Verified
+
+- `python3 emulator/tests/vtor_or_test.py` PASS.
+- `test_mp3.py` with `build-bt-funcs-iso/dump.bin` (`port_vectors
+  0xC0F480`) PASS; with `build-exp-shift/dump.bin` (`port_vectors
+  0xC11380`) and `build-exp-vtor-d3-180/dump.bin` (`0xD30180`) now FAILS
+  in the emulator (`emulator captured PCM to WAV`), matching hardware.
+
+## 0.82.2 — 2026-12-25
+
+### Fixed
+
+- QEMU SL6801 generic DMA model: channels other than LCD channel 1 now
+  honour the T90026 hardware SRAM address limit at `0x00848000`.  A
+  transfer whose source/destination range overlaps
+  `SRAM[0x00848000..0x0087FFFF]` stalls the DMA controller: it copies
+  nothing, sets no `+0x24` done bit, raises no `60+ch` IRQ, and wedges the
+  shared controller so LCD channel 1 also stops completing (`LCDC_STAT`
+  DONE never asserts).  This reproduces the 0.52 stage-1 hardware failure
+  where audio buffers moved to `0x00849E90`/`0x0084E4C8` and MP3 playback
+  froze at `0:00` with a frozen display while SysTick/backlight stayed
+  alive.  The hardware-proven known-good/stock DMA sources are all below
+  the limit (`0x0083E078`, `0x00842128..0x00844130`).
+- Machine property `dma-sram-limit` (default `0x00848000`, `0` disables
+  the check) and a stall log line
+  `sl6801-dma: chN src=... dst=... len=... touches SRAM >= ...`.
+- Regression test `emulator/tests/dma_sram_limit_test.py` (self-contained
+  Thumb guest via gdbstub): high source stalls with status 0 and log,
+  `0x0082D000` completes with done bit1, and `dma-sram-limit=0` lets the
+  high source complete.  Docs: `emulator/docs/audio.md`,
+  `emulator/qemu/README.md`.
+
+### Verified
+
+- `python3 emulator/tests/dma_sram_limit_test.py` PASS.
+- `python3 port/firmware/tools/test_mp3.py --dump port/firmware/build-kg-0516/dump.bin`
+  PASS (known-good image unaffected).
+- `python3 port/firmware/tools/test_mp3.py --dump port/firmware/build-bt-stage1-notask/dump.bin`
+  now FAILS as on hardware (`sl6801-dma: ch2 src=00849e90 ...`).
+- Fixed firmware `0.52.6` (`build-bt-stage1-audiolow/dump.bin`, static
+  low-SRAM audio DMA pool `0x0082D000..0x00832FFF`): `test_mp3.py` PASS
+  normal and `SL6801_SD_WRITE_BUSY_MS=300`, `test_usb_msc.py` PASS,
+  no-HLE stage 1 Bluetooth with SD PASS.
+
+## 0.82.1 — 2026-12-25
+
+### Fixed
+
+- QEMU SL6801 machine: custom firmware images built on top of the stock
+  dump now skip the stock ViewTask/HLE profiles.  They preserve the stock
+  fingerprint block, so the T90026 profile used to be selected and patch
+  stock code addresses that now contain custom XIP code (for example
+  `0x00D40A50` inside LVGL `draw_bg`), corrupting executed instructions
+  in the emulator.  Custom images are detected by their embedded boot
+  banner; stock images keep their profile patches.  Regression test:
+  `emulator/tests/custom_firmware_patch_test.py`.
+
+## 0.82.0 — 2026-12-25
+
+Dynamic SRAM ownership tracking, write tracing and conflict reporting.
+
+### Added
+
+- QEMU SL6801 machine SRAM instrumentation: named ranges with `watch`
+  (`allow`/`track`) or `guard` (`forbidden`) policies, per-range write and
+  conflict counters, last-writer address/size/value/PC/sequence, a bounded
+  256-entry recent-write ring and conflict ring, capped conflict log lines
+  (32 + one suppression notice), and optional `sram-conflict-stop` strict
+  mode that pauses the VM on the first conflict.  Writes are observed but
+  still stored in SRAM; undeclared SRAM keeps the original RAM fast path and
+  there is no overhead unless ranges are declared.
+- Machine properties `sram-regions=NAME:ADDR:SIZE[:POLICY];...`,
+  `sram-trace=on|off`, `sram-conflict-stop=on|off` (plus
+  `SL6801_SRAM_REGIONS` env fallback for early-boot setup), and QMP
+  commands `sl6801-sram-region-add`, `sl6801-sram-region-set`,
+  `sl6801-sram-region-remove`, `sl6801-sram-list`,
+  `sl6801-sram-conflicts`, `sl6801-sram-writes`, `sl6801-sram-clear`,
+  `sl6801-sram-config`.
+- Python `Emulator` helpers in `emulator/gui/runner.py`:
+  `sram_region_add`, `sram_region_set_policy`, `sram_region_remove`,
+  `sram_regions`, `sram_status`, `sram_conflicts`, `sram_writes`,
+  `sram_clear`, `sram_config`, `sram_set_trace`, `sram_set_conflict_stop`.
+- `emulator/tests/sram_instrumentation_test.py`: self-contained regression
+  test (no firmware image needed) that boots the machine with a tiny Thumb
+  SRAM program through the gdbstub and verifies exact conflict PC/address/
+  size/value/region, normal watch/allow writes with no false conflicts,
+  bounded rings with exact dropped counts, conflict log cap/suppression,
+  startup and dynamic region APIs, clear/list/remove/remap, and strict
+  pause-on-conflict.
+- `emulator/docs/sram-conflicts.md`: usage guide with concrete examples for
+  the SD IDMAC bounce buffer (`0x800C00..0x800DFF`) vs reserved low-SRAM
+  globals (`0x800C58..0x800D18`), and the heap/BT overlay ownership map
+  (`0x80CC40..0x81AACC`, old heap `0x8242A0..0x82C298`, FreeRTOS heap
+  `0x82D000..0x86AA9F`, newlib heap/globals `0x86AAA0..0x86DFFF`).
+- QEMU core `system/physmem.c` fix: `address_space_write_rom()` now
+  dispatches writes to non-RAM regions instead of silently discarding
+  them, so gdbstub/loader writes work while SRAM instrumentation overlays
+  are mapped.
+
+### Verified
+
+- `python3 emulator/tests/sram_instrumentation_test.py` PASS (all checks,
+  including strict pause and bounded ring overflow).
+- `python3 port/firmware/tools/test_mp3.py --dump port/firmware/build-bt-stage1-isolate/dump.bin`
+  PASS with SRAM instrumentation disabled (no regression).
+
+## 0.81.0 — 2026-12-23
+
+On-die Bluetooth RF/baseband/IRQ26 model for the no-HLE vendor transport.
+
+### Added
+
+- QEMU models for the SL6801 Bluetooth on-die windows: RF register banks
+  `0x40010000`/`0x40011000` (with polled command/status bits read as 0),
+  baseband control block `0x40020000..0x4002FFFF` and baseband
+  channel/state RAM `0x40030000..0x40037FFF`.  IRQ26 is wired to NVIC IRQ 26
+  as a level line driven by pending flags at `0x40020010`; `0x40020018` is
+  write-one-to-clear ack.
+- Baseband timer/event model: 16 MHz virtual timestamp latch
+  (`0x4002001C`/`0x40020020`, bits 4..19 microseconds), one-shot compare
+  timer (`0x4002000C` bit10 + `0x400200E0`) raising flag `0x400`, and the
+  RF/clock-ready bit12 handshake (`0x1000`) after baseband init plus RCC
+  gate `0x22`, `CLK_ROOT` bit4 and `0x400800E8` bit0.  Status register
+  `0x40020030` masks self-clearing bits 3/31; baseband control
+  `0x40020000` masks self-clearing bits 29/31.
+- `emulator/tests/bt_baremetal_nohle_test.py`: boots
+  `port/firmware/build-bt-baremetal/dump.bin` with no `bt-hle` bridge and
+  checks own boot/UI, IRQ26/compare/bit12 bottom half, the eleven local init
+  HCI frames (Reset, Read Local Features, Read BD_ADDR, stock HCI init
+  commands, Inquiry Command Status, Write Scan Enable), RF/BBR/RCC/CPLD
+  register readbacks, and that
+  `qemu.log` has no hard fault or HLE hook line.  Preview:
+  `port/firmware/assets/previews/stages/bt-baremetal-nohle.png`.
+- `emulator/docs/bt/irq26-baseband-emulation.md`: register table, event
+  rules, disassembly evidence, mandatory vs optional assumptions, and
+  limitations (no RF/air path, baseband flags 0/1/2 not generated, vendor
+  Scan Enable/Inquiry ordering quirk).
+- Firmware fixes needed for the vendor transport: restore the RAM vector
+  table/own IRQ26 handler after ROM `0x2348` forces VTOR to `0x800000`, and
+  submit Inquiry before Write Scan Enable to avoid the vendor controller's
+  transient scan-start state (`0x80381C == 2`).  Optional
+  `SL6801_BB_TRACE=1` logs baseband IRQ/timer events; temporary
+  `SL6801_BB_OFF`/`SL6801_BB_NOIRQ` debug switches were removed.
+
+### Verified
+
+- `python3 emulator/tests/bt_baremetal_nohle_test.py` PASS (against the
+  current **BT test #30** image `bcf04a080593002a89ca3fd0740997a829f8ee277a58703637c4fb83c48aed29`).
+- `python3 emulator/tests/bt_baremetal_firmware_test.py --preview ''` PASS
+  (HLE regression unchanged).
+
+## 0.80.0 — 2026-12-22
+
+Bluetooth Classic HLE bridge and virtual A2DP/AVRCP headset test.
+
+### Added
+
+- QEMU machine properties `bt-hle=on` and `bt-hle-addr=HOST:PORT`:
+  an HLE bridge at the stock HCI/ACL boundary (`hci_send_cmd` `0x81799A`,
+  `hci_acl_send` `0xD80F18`) that forwards commands/ACL frames to an
+  external virtual headset over a TCP line protocol and injects returned
+  HCI events/ACL frames through `btc_send_to_bt_host` (`0xD92820`) from a
+  ViewTask-loop trigger (`0xCFED24`).  Guest calls use a scratch stack and
+  mask interrupts/critical sections; ACL TX is bypassed after capture.
+- `emulator/tests/bt_headset.py`: virtual Bluetooth Classic A2DP sink /
+  AVRCP controller (HCI inquiry/connect/pairing/encryption/remote-name,
+  L2CAP, SDP A2DP Sink + AVRCP Controller, AVDTP, A2DP/SBC capture and
+  AVRCP PassThrough buttons).
+- `emulator/tests/bt_a2dp_test.py`: automated end-to-end test that drives
+  the stock T90026 key-only UI through discovery, connection and playback,
+  verifies RTP/SBC packets, and checks AVRCP Pause/Play/Next against the
+  stock player state and UI.  Combined screenshot:
+  `port/firmware/assets/previews/stages/bt-a2dp.png`.
+- Bluetooth Classic reference docs under `emulator/docs/bt/` (HCI, L2CAP,
+  SDP, AVDTP/A2DP/SBC, AVCTP/AVRCP, emulator model and spec links);
+  `bluetooth.md` and `emulator/README.md` link to them.
+
+## 0.79.1 — 2026-12-21
+
+CPU1 gate control for the custom-firmware research payload.
+
+### Fixed
+
+- Gate id 0 now controls the emulated second Cortex-M4 (CPU1): a port that
+  clears gate 0 (`rcc_cpu1_stop()` / `CPU1 off` in TOOLS) halts CPU1 and
+  logs `sl6801: CPU1 gated off (gate 0 disabled)`; enabling gate 0 again
+  releases the core from the context-2 vector (`0x30000600`). Previously
+  CPU1 stayed in its busy-poll loop after the gate was switched off, and a
+  release was only possible once per boot. Stock profiles keep the stock
+  vector and are unaffected.
+- Regenerated `emulator/qemu/0001-smartlink-sl6801.patch` and updated
+  `emulator/docs/bank-00400000.md` §10 for the full CPU1 dump/off payload
+  (ROM, flash, SRAM, 2 MiB bank, high alias, context vector/RAM).
+
+## 0.79.0 — 2026-12-21
+
+Fixed CPU-rate-limited emulation and stock audio capture.
+
+### Added
+
+- The emulator now runs the guest CPU at a configurable, wall-clock-limited
+  instruction rate using QEMU's `-icount` with the new `freq=<Hz>` option
+  (`align=on,sleep=off` keeps virtual time equal to real time even when
+  vCPUs idle/WFI).  The GUI runner defaults to the T90026 profile: 192 MHz
+  core clock at an assumed Cortex-M4 average CPI of 1.5 (128 MIPS
+  instruction budget), matching the hardware AudioOut load (~70 % at 2x;
+  previously unthrottled TCG reported ~8 %).  Override with
+  `SL6801_CPU_FREQ_HZ`, `SL6801_CPU_CPI`; set `SL6801_CPU_FREQ_HZ=0` for an
+  unthrottled run.
+- QEMU `-icount freq=<Hz>` accepts an arbitrary instruction frequency
+  (100 kHz..2 GHz) in addition to the power-of-two `shift=N` mode.
+
+### Fixed
+
+- Codec PCM tap accepts complete DMA blocks written directly to the codec
+  port even when the stock firmware leaves `DMA_ROUTE` at 0 (stock T90026
+  streams channel 2 into `0x4000910C` without calling
+  `audio_dma_config`), so stock music playback is captured to
+  `run/audio/capture.wav` like the port firmware.
+- Stock touch/player emulation can now be used for A/B audio comparisons:
+  the stock player's `X` button cycles the speed icon directly (`X1`..`X9`;
+  firmware clamps the internal speed index to 5, i.e. max 1/0.7 ≈ 1.43x),
+  while the port supports 1.5x..3.0x.
+
+## 0.78.2 — 2026-12-21
+
+USB host full-speed bulk pacing and throughput-test correction.
+
+### Fixed
+
+- BOT data phases are no longer capped by the host model's 0.5 ms service
+  poll (one 64-byte packet per tick ≈ 128 KB/s). While a BOT data phase is
+  active, the host polls every 20 µs and grants one 64-byte packet slot per
+  52.632 µs, modelling the USB 2.0 full-speed bulk ceiling of 19 × 64-byte
+  transactions per 1 ms frame (1.216 MB/s). A 64 KiB `READ(10)` now takes
+  ~0.06 s (~1 MiB/s) in the emulator; an EP1 interrupt wake-up in the
+  firmware is still required to keep up with the slots.
+- Documented the SL6801 USB speed limit in `emulator/docs/usb.md` and
+  `emulator/docs/usb-mass-storage.md`: the stock descriptors are
+  `bcdUSB 1.10`, bulk `wMaxPacketSize = 64` and the ROM USB buffer is 64
+  bytes, so the link is 12 Mbit/s full-speed (theoretical ~1.2 MB/s). The
+  ≥10 MB/s SD card is not the bottleneck; ~10 MB/s would require USB
+  High-Speed (480 Mbit/s, 512-byte bulk packets), which this device does
+  not expose. The earlier emulator figure of ~120 KiB/s was the 0.5 ms
+  host-poll artifact, not a hardware limit or a target.
+
+## 0.78.1 — 2026-12-20
+
+USB controller model fix.
+
+### Fixed
+
+- EP1 `TXCSR.TXPKTRDY` is bit 0 (`0x0001`), separate from the read-only
+  `FIFONOTEMPTY` bit 1 (`0x0002`); EP0 `CSR0.TXPKTRDY` remains bit 1
+  (`0x0002`).  Previously FIFO writes set `0x0002`, which the host model
+  treated as packet-ready, so a 0.5 ms host poll could consume a partially
+  written bulk-IN packet and desynchronise BOT/SCSI under repeated commands.
+
+## 0.78.0 — 2026-12-20
+
+USB device controller, emulated PC host and stock card-reader mode.
+
+### Added
+
+- The SL6801 USB 2.0 full-speed device controller at `0x40040000` is now
+  modeled with its Inventra/MUSB-style register map: indexed endpoint
+  `TXMAXP`/`TXCSR`/`RXMAXP`/`RXCSR`, EP0 control transfers, endpoint FIFO
+  windows, three DMA channels with status/W1C and completion interrupts,
+  `POWER.SOFTCONN`, `INTRUSB` read-to-clear SOF/RESET bits, `FRAME`, PHY
+  event registers and IRQs 41/42/43.  The stock T90026 firmware detects the
+  emulated PC through SOF frames and shows the **Connection Options** modal.
+- Choosing **Charge & Play** returns to the launcher with the host
+  detached.  Choosing **Charge & Transfer** enters card-reader mode: the
+  stock red USB icon is shown, UI updates are blocked, and the SD card is
+  exported as USB Mass Storage (EP1 IN `0x81` / OUT `0x01`, max packet 64).
+- The machine embeds an emulated PC host (`usb-host` bool QOM property)
+  that resets, enumerates the device via standard control transfers
+  (device/config descriptors, `SET_ADDRESS`, strings, `SET_CONFIGURATION`)
+  and speaks Bulk-Only Transport + SCSI on the bulk endpoints.  A new
+  line-based chardev protocol (`usb-host-chardev`, `usbhost0` socket with
+  `INFO`, `INQUIRY`, `CAPACITY`, `TESTUNIT`, `READ`, `WRITE`, `SCSI`)
+  exposes the host channel to the GUI/test tools.
+- Verified MSC/SCSI traffic against the guest SD image: `INQUIRY` returns
+  `SMTLINK CARDREADER`, `CAPACITY` reports last LBA `0x3ffff` / 512-byte
+  blocks, `READ 0 1` matches sector 0 of `sd.img`, and `WRITE 200000` +
+  `READ 200000 1` match both the host readback and the direct image bytes.
+  Turning the host off aborts any command and exits card-reader mode; the
+  stock firmware deinitializes/reinitializes the SD card and resumes UI
+  (after a host write it runs its normal media/database rescan on remount
+  and then returns to the launcher; no HardFault).
+- The GUI Hardware Bay **USB HOST** switch is enabled: the new
+  `hw/usb_host.py` handler maps OFF/ON to QOM `usb-host`, `runner.py`
+  starts the `usbhost0` chardev on a free port from `GUI_USB_PORT`
+  (default 18620) and re-applies saved switch state at boot.
+
+### Documentation
+
+- Added `emulator/docs/usb.md` (controller register model, host state
+  machine, QOM/GUI wiring, chardev protocol, verification) and
+  `emulator/docs/usb-mass-storage.md` (MSC/BOT/SCSI specification notes,
+  CBW/CSW/CDB layouts, mandatory vs optional behaviour).  Updated
+  `architecture.md`, `platform.md`, `ui-and-skins.md`, `gui/README.md`,
+  `README.md` and `PLAN.md`.
+
+## 0.77.2 — 2026-12-20
+
+### Fixed
+
+- SPI NOR model now models the write-enable latch (`WREN`, opcode `0x06`)
+  and the command-only read-status path (`RDSR` `0x05`, `0x35`).  Page
+  program and erase require `WEL` (status bit1) and clear it afterwards;
+  status reads return bit0 `WIP = 0` and bit1 `WEL`.  Previously program
+  and erase were accepted without `WREN` and status reads wrote
+  `0xFFFFFFFF` to the RAM destination, hiding a firmware bug that makes a
+  real Puya P25Q16 silently ignore writes (including the port firmware's
+  PSMP calibration and NV settings).  See `emulator/docs/flash-nv.md`.
+
+## 0.77.1 — 2026-12-18
+
+### Fixed
+
+- `SDIO_CMD` writes with bit 21 (`UPD_CLK`, update clock registers only)
+  are no longer decoded as card command 0 (`GO_IDLE`).  The T90026 stock
+  firmware updates the SD clock during playback/directory scans; the old
+  decoding deselected the card and emitted `CMD18 state 4 sel=0` warnings,
+  leaving the card in IDLE/DATA while the driver expected TRAN.
+
+## 0.77.0 — 2026-12-18
+
+T90026 no-touch stock profile and GPIO key input.
+
+### Added
+
+- The stock T90026 image (`yp3_2.0.43`, GC9106, FIRM `0x192B18`,
+  fingerprint `0x79FC7657`) now has an in-QEMU ViewTask profile.  It maps
+  the shifted RTOS task/mailbox/`_trans_send_to_view` sites, enables the
+  key-only LCD DMA path, patches the T90026 DSP stubs and applies the
+  key-only view init HLE, so the stock dump boots to the launcher.
+- The opt-in GPIO model (`gpio-model=on`) now models floating input pads:
+  reads of `port+0x10` follow the pull mode written by the stock pin helper
+  (`0xB` active-low scan idle high, `0x5` active-high scan idle low), with
+  external drive overrides through new QOM properties
+  `gpio-in-mask0..3` and `gpio-in-value0..3`.
+- The GUI identifies T90026 by FIRM size, enables the GPIO model for it and
+  wires its 4-way keys: Up/Down and Vol+/− through KADC `0x25`/`0x45`,
+  Left/Right through GPIO3.12 active-high/active-low, and OK as a short
+  POWER press.
+
+### Fixed
+
+- GUI boot waits for the actual `VIEWTASK patched (qemu-side, <profile>)`
+  log line; the marker previously included a closing parenthesis that never
+  matched, so stock boots could stall until the 15 s fallback timeout.
+
+## 0.76.0 — 2026-12-18
+
+Audio codec clock gating, DSP/PA/DMA state and playback gating.
+
+### Added
+
+- The `0x40009000` codec register block and `0x40033000` wave RAM are now
+  gated by audio clock gate `0x25` (REQ+ACK) and codec clock id `0x13`
+  (`0x40080088` bit0).  Unclocked reads return `0` and writes are ignored.
+- `sl6801-audio` models DSP/run (`0x4000940C` bit31), PA/power
+  (`0x40009020`, channel masks `0xD`/`0xD00`/`0xD0000`) and the DMA
+  route/rate fields.  New QOM properties: `clocked`, `dsp-run`,
+  `dsp-cfg0`, `pa-enabled`, `pa-power`, `dma-route`, `dma-channel`,
+  `rate-code` and `audio-active` (plus existing `audio-volume`).
+- PCM streaming follows DSP/run once set: clearing `0x4000940C` bit31
+  silences the tap, while the pre-DSP-run boot self-test path is
+  preserved.  DMA writes to the codec port `0x4000910C` are tapped into
+  wave RAM only while the codec is clocked and `DMA_ROUTE[28:24]` selects
+  that channel; short codec control writes are not mixed into PCM.
+- Generic 8-channel DMA now models stream-form (status bit0) and low-level
+  (status bit1) completions, W1C status clearing, level NVIC IRQs `60+N`
+  (including IRQ62 for audio channel 2) and the summary status at
+  `0x400D000C` / IRQ36.  The low-level audio engine `0x40092000` is
+  RAM-backed and never reports bit31 busy.
+
+### Documentation
+
+- `emulator/docs/audio.md`, `audio-output.md`, `adc.md`, `platform.md`
+  and `emulator/PLAN.md` describe the current codec/DMA model and QOM
+  state.
+
 ## 0.75.0 — 2026-12-17
 
 SD protocol tracing and card-busy write modeling.

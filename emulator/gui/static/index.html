@@ -276,10 +276,13 @@
 <button class="mini-btn" id="rtc-apply" type="button">SET</button>
 </div>
 </div>
-<div class="hw-row hw-row-disabled" data-row="usb_host">
-<div class="hw-copy"><span>USB HOST</span><small>Not supported yet</small></div>
-<em class="todo-chip tiny">LATER</em>
-<div class="hw-off">DISABLED</div>
+<div class="hw-row" data-row="usb_host">
+<div class="hw-copy"><span>USB HOST</span><small>Emulated PC · card-reader channel</small></div>
+<em class="todo-chip tiny hw">HW</em>
+<div aria-checked="false" class="seg" data-switch="usb_host" role="switch" tabindex="0">
+<button data-val="0" type="button">OFF</button>
+<button data-val="1" type="button">ON</button>
+</div>
 </div>
 </div>
 <div class="hw-footer">

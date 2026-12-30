@@ -75,15 +75,22 @@ code are interleaved; there is no separate SDK partition.
 
 ### Emulator
 
-`emulator/qemu/smartlink_sl6801.c` models the SoC: CPU and SRAM, SPI NOR,
-LCD controller and DCS stream, touch, SD/MMC, audio DMA and codec, key ADC,
-PMU/CPLD, RTC and backlight. The GUI (`emulator/gui`) serves the live
-framebuffer, injects touch and keys, exposes switches (battery, SD,
-headphones, backlight), records audio and captures screenshots.
+`emulator/qemu/smartlink_sl6801.c` models the SoC: CPU and SRAM (including
+CPU1 gate control and SRAM ownership/conflict instrumentation), SPI NOR with
+write-enable latch, LCD controller and DCS stream, touch, SD/MMC with a card
+busy window and protocol trace, audio DMA/codec/PCM tap, key ADC and GPIO
+pads, PMU/CPLD, RTC, clock gates, USB 2.0 full-speed device controller with
+an emulated PC host (BOT/SCSI card reader), and the on-die Bluetooth RF /
+baseband register windows with an HLE virtual-headset bridge. The GUI
+(`emulator/gui`) serves the live framebuffer, injects touch and keys, exposes
+hardware switches (battery, charging, headphones, backlight, USB host, SD
+card), records audio/video and captures screenshots.  `-icount freq=<Hz>`
+runs the guest at a configurable wall-clock-limited instruction rate.
 
 The stock firmware is **not modified on disk**. The emulator applies a few
 volatile patches at boot (ViewTask/context-2 wakeups, DSP write stubs) so
-the original dump can run in a single-core model. The dump stays intact.
+the original dump can run in a single-core model; custom firmware images
+are detected and skip the stock patches. The dump stays intact.
 
 ## Dumps you need
 
@@ -257,7 +264,10 @@ wakeups, DSP stubs), never to the dump on disk.
 - **Buttons.** A key-ADC ladder plus a PMU power key; the page manager
   deadlocks if a local “space available” wakeup is missing.
 - **Bluetooth.** The vendor stack is large, interleaved with UI code and
-  talks to an on-die controller through a proprietary register window.
+  talks to an on-die controller through a proprietary register window.  An
+  HLE bridge at the HCI/ACL boundary and a baseband/IRQ26 register model
+  make discovery, pairing, A2DP playback and AVRCP testable without an RF
+  front end.
 - **Legal boundaries.** The stock ROM, firmware and assets are proprietary;
   they are not part of the public repository.
 

@@ -8,8 +8,11 @@ branch `sl6801-machine` (based on tag `v8.2.2`).  The local
 `0001-smartlink-sl6801.patch` is generated from a pristine tree with
 `scripts/regen_qemu_patch.sh` and applies to that tag.
 The machine models the SL6801 board used by the touch and keys-only
-players: CPU/SRAM, SPI NOR/XIP, panel and LCD DMA, touch, SD/MMC, audio,
-key ADC, CPLD/PMU, RTC, backlight and the clock-gate controller.
+players: CPU/SRAM (plus optional CPU1/context-2 and SRAM ownership
+instrumentation), SPI NOR/XIP, panel and LCD DMA, touch, SD/MMC, audio codec
+and DMA with PCM tap, key ADC/GPIO, USB 2.0 full-speed device controller plus
+an emulated PC host, Bluetooth RF/baseband windows with an HLE headset
+bridge, CPLD/PMU, RTC, backlight and the clock-gate controller.
 
 ## What the machine provides
 
@@ -39,6 +42,37 @@ Properties:
 - `flash` — SPI NOR, loaded into the XIP window `0x00C00000`; the low alias
   stays visible above the ROM.
 - `trampolines` — legacy debug path only, `0x0086C000`.
+- `flash-nv` — optional path to the live flash/NV overlay image.
+- `sd-image`, `sd-read-only` / `read-only` — virtual SD card image and
+  read-only switch.
+- `viewtask-local` — apply the in-QEMU stock ViewTask/context-2 patch
+  (`off` disables it, e.g. when parked under `-S`).
+- `dma-sram-limit=UINT32` — default `0x00848000`; generic DMA channels
+  (except LCD channel 1) stall transfers whose source/destination touches
+  SRAM at/above this address. `0` disables the limit.
+- Vector fetch models the hardware **VTOR OR erratum**
+  (`VTOR | 4 × exception` instead of `VTOR + 4 × exception`, via the
+  internal `v7m-vtor-or` CPU/ARMv7M property).
+- `sram-regions=NAME:ADDR:SIZE[:POLICY];...` — named SRAM ranges with
+  `allow` / `track` / `guard` policies; `sram-trace=on|off` and
+  `sram-conflict-stop=on|off` control tracing and strict pause-on-conflict.
+  `SL6801_SRAM_REGIONS` gives an early-boot environment fallback. QMP
+  commands `sl6801-sram-*` manage regions, conflicts and recent writes.
+- `bt-hle=on` and `bt-hle-addr=HOST:PORT` — enable the Bluetooth Classic HLE
+  bridge at the HCI/ACL boundary and connect it to a virtual A2DP/AVRCP
+  headset (for example `emulator/tests/bt_headset.py`). Requires a running
+  guest (not `-S`) together with `viewtask-local=on`; dual-core firmware
+  sees an HLE marker at `0x00878FF0`, and IRQ26 is routed to both cores.
+- `usb-host=on` and `usb-host-chardev=...` — attach the emulated PC host
+  (SOF/reset, enumeration, Bulk-Only Transport + SCSI over the card-reader
+  endpoints) to a chardev.
+- `gpio-model=on`, `gpio-in-mask0..3`, `gpio-in-value0..3` — optional GPIO
+  floating-input model and external pad drive overrides used by the T90026
+  key layout.
+- SD trace: `SL6801_SD_TRACE_FILE=<path>` (enables tracing),
+  `SL6801_SD_TRACE_DATA=1`, `SL6801_SD_WRITE_BUSY_MS` (default 5 ms).
+- CPU rate limiting uses QEMU `-icount freq=<Hz>` (for example `--icount
+  freq=128000000,align=on,sleep=off`); `SL6801_CPU_FREQ_HZ=0` disables it.
 
 `build_qemu_m1.sh` builds the machine; the `m1` in the name is historical.
 
@@ -108,23 +142,31 @@ automatically.
   `0x0..0x5C000`.  CPU reset uses the synthetic reset stub so the stock
   bootloader runs with the real ROM APIs.
 - M1 fallback still uses synthetic ROM stubs and SRAM trampolines.
-- Bluetooth and FM radio are not emulated; USB host, battery charging events
-  and some peripheral details remain partial.
+- FM radio is not emulated.  Bluetooth has a baseband/IRQ26 register model
+  and an HLE virtual-headset path; there is no RF/air path, and some
+  baseband flags are not generated.  USB host is modeled for the stock
+  card-reader BOT/SCSI path; other USB classes/peripherals are not.
 - The panel model tracks controller RAM, power/sleep/booster state and DCS
   traffic, but gamma, `MADCTL` `MV/MX/MY` and exact panel timing are not
   modelled.  Analog power-rail behavior is not modelled either.
 - Stock firmware is not modified on disk; the emulator applies volatile
-  in-RAM patches for the single-core model.
+  in-RAM patches for the single-core model. Custom firmware images built on
+  a stock dump are detected and skip the stock patches.
 
 ## Patch contents
 
 `0001-smartlink-sl6801.patch` adds:
 
-- `hw/arm/smartlink_sl6801.c` — the machine;
-- `hw/arm/smartlink_audio.c` — audio codec/DAC model;
+- `hw/arm/smartlink_sl6801.c` — the machine, SRAM instrumentation, USB
+  controller/host, Bluetooth baseband/HLE and CPU1 handling;
+- `hw/arm/smartlink_audio.c` — audio codec/DAC/DMA route model and PCM tap;
 - `hw/arm/smartlink_sd.c` — SD/MMC host + virtual card (PIO/IDMAC, card busy
   window, CMD13/READY_FOR_DATA, optional trace with `SL6801_SD_TRACE_FILE` /
   `SL6801_SD_TRACE_DATA`);
+- `accel/tcg/icount-common.c`, `system/vl.c` — `-icount freq=<Hz>` support;
+- `system/physmem.c` — `address_space_write_rom()` fix for non-RAM regions;
+- `include/hw/arm/armv7m.h`, `hw/arm/armv7m.c`, `target/arm/*` — VTOR OR
+  vector-fetch erratum property;
 - a `CONFIG_SMARTLINK_SL6801` entry in `hw/arm/Kconfig`;
 - a build rule in `hw/arm/meson.build`;
 - `CONFIG_SMARTLINK_SL6801=y` in `configs/devices/arm-softmmu/default.mak`.

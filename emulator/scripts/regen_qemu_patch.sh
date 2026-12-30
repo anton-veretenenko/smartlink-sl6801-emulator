@@ -24,6 +24,14 @@ FILES=(
     configs/devices/arm-softmmu/default.mak
     hw/arm/Kconfig
     hw/arm/meson.build
+    accel/tcg/icount-common.c
+    system/vl.c
+    system/physmem.c
+    include/hw/arm/armv7m.h
+    hw/arm/armv7m.c
+    target/arm/cpu.c
+    target/arm/cpu.h
+    target/arm/tcg/m_helper.c
 )
 
 {

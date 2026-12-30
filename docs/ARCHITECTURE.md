@@ -26,8 +26,15 @@ no separate SDK partition.
 - touch (CST726/CST816D over I²C);
 - SD/MMC and FatFs block device;
 - audio DMA and codec, PCM tap to the host;
-- key ADC, CPLD/PMU (including `+0x98` busy/ready handshakes and
+- key ADC, GPIO pads, CPLD/PMU (including `+0x98` busy/ready handshakes and
   read-modify-write state), RTC, backlight;
+- SPI NOR write-enable/status latch, generic 8-channel DMA with SRAM address
+  limit and completions/IRQs, CPU-rate-limited `-icount freq=`;
+- USB 2.0 full-speed device controller (`0x40040000`) plus an emulated PC
+  host (descriptors, BOT/SCSI, card-reader flow);
+- on-die Bluetooth RF/baseband register windows, IRQ26 and an HLE bridge to
+  a virtual Classic headset (A2DP/SBC capture, AVRCP);
+- SRAM ownership tracking, write tracing and conflict reporting;
 - QOM properties and GUI API for switches, keys, screenshots, audio.
 
 ## GUI
@@ -42,6 +49,7 @@ The stock image is a single XIP monolith: FreeRTOS, LVGL 8, FatFs, media
 codecs and the Bluetooth host stack. The emulator does not modify the image
 on disk; it applies a few volatile patches in guest RAM at boot (ViewTask /
 context-2 wakeups, DSP write stubs) so the single-core model can run it.
+Custom firmware images are detected and skip the stock ViewTask/HLE patches.
 
 ## Firmware project
 

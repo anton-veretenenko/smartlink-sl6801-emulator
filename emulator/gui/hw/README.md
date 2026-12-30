@@ -31,6 +31,9 @@ Existing QOM properties:
 | `jack-present` | bool | headphone jack state |
 | `rtc-override` | bool | use `rtc-epoch` instead of host time |
 | `rtc-epoch` | uint32 | Unix time for the override |
+| `usb-host` | bool | enable the emulated PC host (USB card-reader flow) |
+| `audio-volume` | uint32 | audio output volume |
+| `gpio-in-mask0..3`, `gpio-in-value0..3` | uint32 | external GPIO pad drive masks/values |
 
 If a QOM property is missing the module should return
 `{"applied": False, "note": "..."}` instead of crashing.

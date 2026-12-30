@@ -39,6 +39,29 @@ OBJECT_DECLARE_SIMPLE_TYPE(SL6801AudioState, SL6801_AUDIO)
 #define AUDIO_WAVE_BASE   0x40033000u
 #define AUDIO_WAVE_SIZE   0x1000u
 
+#define AUDIO_REG_GLOBAL     0x000u
+#define AUDIO_REG_DMA_ROUTE  0x008u
+#define AUDIO_REG_PA_POWER   0x020u
+#define AUDIO_REG_CAP_RATE   0x100u
+#define AUDIO_REG_CAP_MODE   0x108u
+#define AUDIO_REG_STATUS     0x114u
+#define AUDIO_REG_CH0_EN     0x130u
+#define AUDIO_REG_CH1_EN     0x150u
+#define AUDIO_REG_CH2_EN     0x170u
+#define AUDIO_REG_DAC_RATE   0x200u
+#define AUDIO_REG_DAC_MODE   0x208u
+#define AUDIO_REG_DAC_READY  0x214u
+#define AUDIO_REG_DSP_CFG0   0x40Cu
+
+#define AUDIO_DSP_RUN        (1u << 31)
+#define AUDIO_PA_CH0_MASK    0x0000000Du
+#define AUDIO_PA_CH1_MASK    0x00000D00u
+#define AUDIO_PA_CH2_MASK    0x00D0000u
+
+/* Implemented in smartlink_sl6801.c: codec clock gate 0x25 + clock id 0x13. */
+bool sl6801_audio_clock_enabled(void);
+bool sl6801_audio_dma_channel_routed(unsigned ch);
+
 #define AUDIO_RATE        48000
 #define AUDIO_CHANNELS    2
 #define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * 2)
@@ -69,8 +92,11 @@ struct SL6801AudioState {
     uint32_t play_left;
 
     bool header_sent;
+    bool dsp_started;
     uint32_t fallback_volume;
 };
+
+static SL6801AudioState *s_audio_instance;
 
 /* ------------------------------------------------------------------ */
 /* Volume: firmware software gain in guest RAM                         */
@@ -187,15 +213,32 @@ static void audio_chr_event(void *opaque, QEMUChrEvent event)
     }
 }
 
+static bool audio_output_active(SL6801AudioState *s)
+{
+    if (!sl6801_audio_clock_enabled()) {
+        return false;
+    }
+    /* Before DSP run has ever been set, preserve the legacy boot-tone path. */
+    return !s->dsp_started ||
+           (s->reg[AUDIO_REG_DSP_CFG0 / 4] & AUDIO_DSP_RUN) != 0;
+}
+
 static void audio_tick(void *opaque)
 {
     SL6801AudioState *s = opaque;
     uint8_t block[AUDIO_BLOCK_BYTES];
     uint32_t chunk = MIN(s->play_left, (uint32_t)sizeof(block));
+    bool active = audio_output_active(s);
 
     memset(block, 0, sizeof(block));
     if (chunk) {
-        memcpy(block, s->wave_data + s->play_pos, chunk);
+        /*
+         * Hardware only sends audible PCM while the codec DSP/run bit
+         * (0x4000940C bit31) is set and its clock gate/clock are enabled.
+         */
+        if (active) {
+            memcpy(block, s->wave_data + s->play_pos, chunk);
+        }
         s->play_pos += chunk;
         s->play_left -= chunk;
     }
@@ -231,23 +274,17 @@ static void audio_queue_wave(SL6801AudioState *s)
 /* Codec registers                                                     */
 /* ------------------------------------------------------------------ */
 
-static uint64_t audio_regs_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t audio_reg_word(SL6801AudioState *s, unsigned idx)
 {
-    SL6801AudioState *s = opaque;
-    uint32_t value;
-
-    if (offset >= AUDIO_REGS_SIZE) {
-        return 0;
-    }
-    value = s->reg[offset >> 2];
+    uint32_t value = s->reg[idx];
 
     /*
      * STATUS (+0x114) and DAC_READY (+0x214) have a busy bit that the
      * firmware sets and then polls until it clears.  Never report busy.
      */
-    switch (offset & ~3u) {
-    case 0x114:
-    case 0x214:
+    switch (idx * 4u) {
+    case AUDIO_REG_STATUS:
+    case AUDIO_REG_DAC_READY:
         value &= ~2u;
         break;
     default:
@@ -256,29 +293,73 @@ static uint64_t audio_regs_read(void *opaque, hwaddr offset, unsigned size)
     return value;
 }
 
+static uint64_t audio_regs_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SL6801AudioState *s = opaque;
+    uint64_t value = 0;
+
+    if (!sl6801_audio_clock_enabled()) {
+        return 0;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr off = offset + i;
+        uint32_t word;
+        uint8_t byte;
+
+        if (off >= AUDIO_REGS_SIZE) {
+            break;
+        }
+        word = audio_reg_word(s, (unsigned)(off >> 2));
+        byte = (uint8_t)(word >> ((off & 3u) * 8u));
+        value |= (uint64_t)byte << (8u * i);
+    }
+    return value;
+}
+
 static void audio_regs_write(void *opaque, hwaddr offset,
                              uint64_t value, unsigned size)
 {
     SL6801AudioState *s = opaque;
+    hwaddr first;
+    hwaddr last;
 
-    if (offset >= AUDIO_REGS_SIZE) {
+    if (!sl6801_audio_clock_enabled() || offset >= AUDIO_REGS_SIZE) {
         return;
     }
-    s->reg[offset >> 2] = (uint32_t)value;
+    first = offset;
+    last = offset + size - 1;
+    if (last >= AUDIO_REGS_SIZE) {
+        last = AUDIO_REGS_SIZE - 1;
+    }
 
-    switch (offset & ~3u) {
-    case 0x000: {
-        /*
-         * Codec block enable (bit31).  Nothing to route yet, but keep the
-         * PCM tap header alive for a chardev opened after boot.
-         */
-        if (value & 0x80000000u) {
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr off = offset + i;
+        uint32_t idx;
+        unsigned shift;
+        uint32_t mask;
+        uint32_t byte;
+
+        if (off >= AUDIO_REGS_SIZE) {
+            break;
+        }
+        idx = (uint32_t)(off >> 2);
+        shift = (unsigned)(off & 3u) * 8u;
+        mask = 0xFFu << shift;
+        byte = (uint32_t)((value >> (8u * i)) & 0xFFu);
+        s->reg[idx] = (s->reg[idx] & ~mask) | (byte << shift);
+    }
+
+    if (first < 4) {
+        /* Codec block enable: keep the PCM header alive for a chardev
+         * opened after boot. */
+        if (s->reg[AUDIO_REG_GLOBAL / 4] & 0x80000000u) {
             audio_send_header(s);
         }
-        break;
     }
-    default:
-        break;
+    if (first <= AUDIO_REG_DSP_CFG0 && last >= AUDIO_REG_DSP_CFG0) {
+        if (s->reg[AUDIO_REG_DSP_CFG0 / 4] & AUDIO_DSP_RUN) {
+            s->dsp_started = true;
+        }
     }
 }
 
@@ -299,7 +380,7 @@ static uint64_t audio_wave_read(void *opaque, hwaddr offset, unsigned size)
     SL6801AudioState *s = opaque;
     uint64_t value = 0;
 
-    if (offset >= AUDIO_WAVE_SIZE) {
+    if (!sl6801_audio_clock_enabled() || offset >= AUDIO_WAVE_SIZE) {
         return 0;
     }
     switch (size) {
@@ -325,7 +406,7 @@ static void audio_wave_write(void *opaque, hwaddr offset,
 {
     SL6801AudioState *s = opaque;
 
-    if (offset >= AUDIO_WAVE_SIZE) {
+    if (!sl6801_audio_clock_enabled() || offset >= AUDIO_WAVE_SIZE) {
         return;
     }
     switch (size) {
@@ -365,6 +446,86 @@ static const MemoryRegionOps audio_wave_ops = {
 /* QOM                                                                 */
 /* ------------------------------------------------------------------ */
 
+bool sl6801_audio_dma_channel_routed(unsigned ch)
+{
+    SL6801AudioState *s = s_audio_instance;
+
+    if (!s) {
+        return true;
+    }
+    if (!sl6801_audio_clock_enabled()) {
+        return false;
+    }
+    uint32_t route = s->reg[AUDIO_REG_DMA_ROUTE / 4];
+    return ((route >> 24) & 0x1Fu) == (ch & 0x1Fu);
+}
+
+static bool audio_pa_enabled(SL6801AudioState *s)
+{
+    uint32_t pa = s->reg[AUDIO_REG_PA_POWER / 4];
+    return (pa & (AUDIO_PA_CH0_MASK | AUDIO_PA_CH1_MASK |
+                  AUDIO_PA_CH2_MASK)) != 0;
+}
+
+static bool sl6801_audio_get_clocked(Object *obj, Error **errp)
+{
+    return sl6801_audio_clock_enabled();
+}
+
+static bool sl6801_audio_get_dsp_run(Object *obj, Error **errp)
+{
+    SL6801AudioState *s = SL6801_AUDIO(obj);
+
+    return (s->reg[AUDIO_REG_DSP_CFG0 / 4] & AUDIO_DSP_RUN) != 0;
+}
+
+static bool sl6801_audio_get_pa_enabled(Object *obj, Error **errp)
+{
+    return audio_pa_enabled(SL6801_AUDIO(obj));
+}
+
+static bool sl6801_audio_get_audio_active(Object *obj, Error **errp)
+{
+    return audio_output_active(SL6801_AUDIO(obj));
+}
+
+static void sl6801_audio_get_u32_prop(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    SL6801AudioState *s = SL6801_AUDIO(obj);
+    uint32_t value;
+
+    if (!strcmp(name, "dsp-cfg0")) {
+        value = s->reg[AUDIO_REG_DSP_CFG0 / 4];
+    } else if (!strcmp(name, "pa-power")) {
+        value = s->reg[AUDIO_REG_PA_POWER / 4];
+    } else if (!strcmp(name, "dma-route")) {
+        value = s->reg[AUDIO_REG_DMA_ROUTE / 4];
+    } else if (!strcmp(name, "dma-channel")) {
+        value = (s->reg[AUDIO_REG_DMA_ROUTE / 4] >> 24) & 0x1Fu;
+    } else if (!strcmp(name, "rate-code")) {
+        value = (s->reg[AUDIO_REG_DAC_RATE / 4] >> 8) & 0xFu;
+    } else {
+        value = 0;
+    }
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void sl6801_audio_reset(DeviceState *dev)
+{
+    SL6801AudioState *s = SL6801_AUDIO(dev);
+
+    memset(s->reg, 0, sizeof(s->reg));
+    memset(s->wave_data, 0, sizeof(s->wave_data));
+    s->dsp_started = false;
+    s->play_pos = 0;
+    s->play_left = 0;
+    if (s->timer) {
+        timer_del(s->timer);
+    }
+}
+
 static void sl6801_audio_realize(DeviceState *dev, Error **errp)
 {
     SL6801AudioState *s = SL6801_AUDIO(dev);
@@ -391,12 +552,16 @@ static void sl6801_audio_realize(DeviceState *dev, Error **errp)
 
     s->fallback_volume = 70;
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, audio_tick, s);
+    s_audio_instance = s;
 }
 
 static void sl6801_audio_unrealize(DeviceState *dev)
 {
     SL6801AudioState *s = SL6801_AUDIO(dev);
 
+    if (s_audio_instance == s) {
+        s_audio_instance = NULL;
+    }
     if (s->timer) {
         timer_del(s->timer);
         timer_free(s->timer);
@@ -416,12 +581,31 @@ static void sl6801_audio_class_init(ObjectClass *klass, void *data)
 
     dc->realize = sl6801_audio_realize;
     dc->unrealize = sl6801_audio_unrealize;
+    dc->reset = sl6801_audio_reset;
     device_class_set_props(dc, sl6801_audio_properties);
     set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
 
     object_class_property_add(klass, "audio-volume", "uint32",
                               sl6801_audio_get_volume,
                               sl6801_audio_set_volume, NULL, NULL);
+    object_class_property_add_bool(klass, "clocked",
+                                   sl6801_audio_get_clocked, NULL);
+    object_class_property_add_bool(klass, "dsp-run",
+                                   sl6801_audio_get_dsp_run, NULL);
+    object_class_property_add_bool(klass, "pa-enabled",
+                                   sl6801_audio_get_pa_enabled, NULL);
+    object_class_property_add_bool(klass, "audio-active",
+                                   sl6801_audio_get_audio_active, NULL);
+    object_class_property_add(klass, "dsp-cfg0", "uint32",
+                              sl6801_audio_get_u32_prop, NULL, NULL, NULL);
+    object_class_property_add(klass, "pa-power", "uint32",
+                              sl6801_audio_get_u32_prop, NULL, NULL, NULL);
+    object_class_property_add(klass, "dma-route", "uint32",
+                              sl6801_audio_get_u32_prop, NULL, NULL, NULL);
+    object_class_property_add(klass, "dma-channel", "uint32",
+                              sl6801_audio_get_u32_prop, NULL, NULL, NULL);
+    object_class_property_add(klass, "rate-code", "uint32",
+                              sl6801_audio_get_u32_prop, NULL, NULL, NULL);
 }
 
 static const TypeInfo sl6801_audio_info = {
